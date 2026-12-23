@@ -17,47 +17,25 @@ test("origin includes port and protected routes are rejected", () => {
     assert.equal(page.checkLocation(url), false);
 });
 
-test("only safe controls can be clicked and inspect does not return page text", () => {
-  let clicks = 0;
-  class HTMLElement {}
-  const button = Object.assign(new HTMLElement(), {
-    innerText: "Next", matches: () => true, closest: () => null, getAttribute: () => null,
-    getClientRects: () => [1], hasAttribute: () => false, getBoundingClientRect: () => ({ width: 20, height: 20 }),
-    contains: () => true, checkVisibility: () => true, click: () => clicks++
-  });
-  const document = {
-    title: "private title", visibilityState: "visible", documentElement: {},
-    querySelector: () => null, elementFromPoint: () => button,
-    querySelectorAll: css => css.startsWith("button") ? [button] : []
-  };
-  const window = {};
-  window.top = window;
-  Object.assign(page, { window, document, HTMLElement, location: new URL(href),
-    innerWidth: 800, innerHeight: 600, scrollY: 0 });
+test("selectors cannot probe input values or expose arbitrary page text", async () => {
+  const { pageFixture } = await import("./page-fixture.mjs");
+  const dom = pageFixture(href);
+  Object.assign(page, dom.globals);
   const run = (action, selector = "button") => page.runOnPage(action, selector, href);
   assert.equal(run("click").result.ok, true);
   assert.equal(run("click", "input[value^=a]").error, "unsafe_selector");
-  button.innerText = "Buy";
-  button.getAttribute = name => name === "data-testid" ? "Next" : null;
-  assert.equal(run("click").error, "unsafe_click");
-  assert.equal(clicks, 1);
-  button.innerText = "Next";
+  dom.button.innerText = "Buy";
+  assert.equal(run("click").error, "approval_required");
+  assert.equal(dom.button.clicks, 1);
+  dom.button.innerText = "Next";
   assert.equal(run("click", "label:Next").result.ok, true);
-  assert.equal(clicks, 2);
-  let scrolled = false;
-  button.scrollIntoView = () => scrolled = true;
   assert.equal(run("scroll", "item:1").result.ok, true);
-  assert.equal(scrolled, true);
+  assert.equal(dom.button.scrolled, true);
   assert.equal(run("scroll", "item:2").error, "missing_item");
-  assert.equal(run("click", "item:1").error, "unsafe_selector");
+  assert.equal(run("click", "item:1").result.ok, true);
   assert.equal(run("click", "label:Buy").error, "expected_one_match");
-  document.querySelectorAll = () => [{getClientRects: () => []}];
-  assert.equal(run("guard").ok, true);
-  document.querySelectorAll = () => [button];
-  assert.equal(run("guard").blocked, true);
-  document.querySelectorAll = () => [];
-  assert.doesNotMatch(JSON.stringify(run("inspect")), /Buy|private/);
-  document.querySelector = () => ({});
+  assert.doesNotMatch(JSON.stringify(run("inspect")), /Private/);
+  dom.globals.document.querySelector = () => ({});
   assert.equal(run("guard").blocked, true);
 });
 
@@ -76,7 +54,8 @@ function harness(local = {}, memory = {}, flags = {}) {
     get: async () => tab, query: async () => [tab],
     captureVisibleTab: async () => "data:image/jpeg;base64,/9j/"
   };
-  const calls = [];
+  const calls = [], injections = [];
+  const windows = { getLastFocused: async () => win, onFocusChanged: event(), WINDOW_ID_NONE: -1 };
   const area = data => ({
     get: async name => ({ [name]: data[name] }),
     set: async values => {
@@ -93,8 +72,17 @@ function harness(local = {}, memory = {}, flags = {}) {
     URL, AbortSignal, crypto: webcrypto, TextEncoder,
     setTimeout(fn, delay) { timer = { fn, delay }; firstPoll.resolve(); }, clearTimeout() { timer = null; },
     browser: { runtime, tabs, storage, alarms,
-      windows: { getLastFocused: async () => win, onFocusChanged: event() },
-      scripting: { executeScript: async () => [{ result: flags.blocked ? { blocked: true } : { ok: true } }] } },
+      windows,
+      scripting: { executeScript: async ({ args }) => {
+        injections.push(args);
+        if (flags.blocked) return [{ result: { blocked: true } }];
+        if (flags.hidden && !args[5]) return [{ result: { error: "foreground_required" } }];
+        if ((args[0] === "click" || args[0] === "fill") && args[1] !== "#safe")
+          return [{ result: { approval: { label: "변경", reason: "계정 변경" } } }];
+        if (args[0] === "captureGuard" && flags.hasInput)
+          return [{ result: { error: "capture_not_allowed" } }];
+        return [{ result: ["guard", "captureGuard"].includes(args[0]) ? { ok: true } : { result: { ok: true } } }];
+      } } },
     fetch: async (url, options) => {
       calls.push(url);
       if (flags.offline) throw new Error("offline");
@@ -116,6 +104,11 @@ function harness(local = {}, memory = {}, flags = {}) {
         return ok({ token, expiresAt, proof });
       }
       if (flags.unauthorized) return { ok: false, status: 401 };
+      if (action === "check") {
+        assert.equal(options.headers.Authorization, "Bearer " + token);
+        if (flags.check) await flags.check();
+        return ok({ ok: true });
+      }
       return ok({ command: null });
     }
   });
@@ -126,7 +119,9 @@ function harness(local = {}, memory = {}, flags = {}) {
   const capture = () => vm.runInContext('execute(session, { action: "screenshot" })', ctx);
   const tick = () => timer.fn();
   const renew = () => vm.runInContext("session.expiresAt = Date.now() + 1000; poll(session)", ctx);
-  return { pair, capture, tabs, calls, win, send, tick, renew, settled: firstPoll.promise, delay: () => timer?.delay };
+  const execute = (action, args) => vm.runInContext("execute", ctx)(vm.runInContext("session", ctx), { action, args });
+  const expire = () => vm.runInContext("session.pending.expiresAt = Date.now()", ctx);
+  return { execute, expire, injections, windows, tab, pair, capture, tabs, calls, win, send, tick, renew, settled: firstPoll.promise, delay: () => timer?.delay };
 }
 
 test("web messages ignored, navigation out of scope revokes session", async () => {
@@ -153,6 +148,23 @@ test("capture requires foreground window and rejects even a switch back during c
   assert.equal((await capture()).error, "tab_changed");
 });
 
+test("capture checks for populated inputs before and after taking the image", async () => {
+  const flags = { hasInput: true };
+  const { pair, capture, tabs } = harness({}, {}, flags);
+  await pair(undefined, true);
+  let count = 0;
+  tabs.captureVisibleTab = async () => {
+    count++;
+    flags.hasInput = true;
+    return "data:image/jpeg;base64,/9j/";
+  };
+  assert.equal((await capture()).error, "capture_not_allowed");
+  assert.equal(count, 0);
+  flags.hasInput = false;
+  assert.equal((await capture()).error, "capture_not_allowed");
+  assert.equal(count, 1);
+});
+
 test("screen capture is opt-in for each pairing", async () => {
   const { pair, capture } = harness();
   await pair();
@@ -164,7 +176,7 @@ test("only a derived credential persists, restored approval renews and restart n
   const first = harness(local, memory);
   await first.pair(undefined, true);
   assert.deepEqual(local, { deviceKey: key });
-  assert.deepEqual(JSON.parse(JSON.stringify(memory)), { approval: { id: 1, windowId: 2, capture: true } });
+  assert.deepEqual(JSON.parse(JSON.stringify(memory)), { approval: { id: 1, windowId: 2, capture: true, background: false } });
   const restored = harness(local, memory);
   await restored.settled;
   assert.equal((await restored.send("status")).connected, true);
@@ -266,4 +278,157 @@ test("disconnect wins over an unfinished storage write", { timeout: 2000 }, asyn
   assert.deepEqual(local, {});
   assert.deepEqual(memory, {});
   assert.equal(client.calls.some(url => url.endsWith("/poll")), false);
+});
+
+async function requestApproval(flags = {}) {
+  const client = harness({}, {}, flags);
+  await client.pair();
+  await client.settled;
+  const { result } = await client.execute("fill", { selector: "#target", text: "private text" });
+  assert.deepEqual(Object.keys(result).sort(), ["approvalRequired", "expiresAt"]);
+  assert.equal(result.approvalRequired, true);
+  assert.ok(result.expiresAt > Date.now() && result.expiresAt <= Date.now() + 45000);
+  const { pending } = await client.send("status");
+  assert.equal(pending.action, "fill");
+  assert.equal(pending.label, "변경");
+  assert.deepEqual(Object.keys(pending).sort(), ["action", "expiresAt", "label", "reason", "tabId", "ticket"]);
+  assert.deepEqual(Array.from(client.injections.at(-1)), ["fill", "#target", href, "private text", pending.ticket, false]);
+  return { ...client, ticket: pending.ticket, approvals: () => client.injections.filter(args => args[0] === "approve") };
+}
+
+test("only the popup can consume a ticket once, and reads remain available while waiting", async () => {
+  const { execute, ticket, send, approvals, windows } = await requestApproval();
+  for (const action of ["click", "fill", "scroll"]) assert.equal((await execute(action)).error, "approval_pending");
+  for (const action of ["inspect", "video"]) assert.ok((await execute(action)).result.ok);
+  assert.equal((await execute("approve", { ticket })).error, "invalid_action");
+  assert.equal(await send("approve", { ticket }, href), undefined);
+  assert.equal((await send("approve", { ticket: "wrong" })).decision, "invalid");
+  windows.onFocusChanged.emit(-1);
+  windows.onFocusChanged.emit(2);
+  const results = await Promise.all([send("approve", { ticket }), send("approve", { ticket })]);
+  assert.deepEqual(results.map(r => r.decision).sort(), ["approved", "invalid"]);
+  assert.equal((await send("approve", { ticket })).decision, "invalid");
+  assert.equal(approvals().length, 1);
+  assert.deepEqual(Array.from(approvals()[0]), ["approve", "", href, "", ticket, false]);
+});
+
+test("reject, expiry, lost access and tab or window changes prevent later execution", async () => {
+  for (const invalidate of [
+    async c => assert.equal((await c.send("reject", { ticket: c.ticket })).decision, "rejected"),
+    c => c.expire(), c => c.send("release"), c => c.send("disconnect"), c => c.renew(),
+    c => c.tabs.onUpdated.emit(1, { status: "loading" }),
+    c => c.tabs.onUpdated.emit(1, { url: href + "/other" }),
+    c => c.tabs.onActivated.emit({ windowId: 2, tabId: 4 }),
+    c => c.windows.onFocusChanged.emit(3),
+    c => { c.tab.active = false; }, c => { c.tab.url += "/other"; },
+    (c, flags) => { flags.unauthorized = true; },
+    (c, flags) => { flags.offline = true; return c.tick(); }
+  ]) {
+    const flags = {};
+    const c = await requestApproval(flags);
+    await invalidate(c, flags);
+    const result = await c.send("approve", { ticket: c.ticket });
+    assert.notEqual(result.decision, "approved", String(invalidate));
+    assert.equal(result.pending, undefined);
+    assert.equal(c.approvals().length, 0);
+  }
+});
+
+test("a switch or rejection during server validation cancels the in-flight approval", async () => {
+  for (const cancel of [c => c.tabs.onUpdated.emit(1, { status: "loading" }),
+    c => c.send("reject", { ticket: c.ticket }), c => c.send("release"), c => c.expire()]) {
+    const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
+    const c = await requestApproval({ check: () => { arrived.resolve(); return resume.promise; } });
+    const decision = c.send("approve", { ticket: c.ticket });
+    await arrived.promise;
+    await cancel(c);
+    resume.resolve();
+    assert.notEqual((await decision).decision, "approved");
+    assert.equal(c.approvals().length, 0);
+  }
+});
+
+test("background access is off by default and cannot authorize a hidden tab initially", async () => {
+  for (const state of ["inactive", "unfocused"]) {
+    const c = harness();
+    const hide = value => {
+      if (state === "inactive") c.tab.active = !value;
+      else c.win.focused = !value;
+    };
+    hide(true);
+    assert.equal((await c.send("pair", { code, background: true })).approved, false);
+    assert.equal(c.injections.length, 0);
+    hide(false);
+    assert.equal((await c.pair()).background, false);
+    hide(true);
+    for (const action of ["inspect", "video", "scroll", "click", "fill"])
+      assert.equal((await c.execute(action)).error, "tab_not_ready");
+    assert.ok(c.injections.every(args => args[0] === "guard" && args[5] === false));
+  }
+});
+
+test("background opt-in permits ordinary actions but never capture or risky requests", async () => {
+  const c = harness();
+  const status = await c.send("pair", { code, background: true, capture: true });
+  assert.equal(status.background, true);
+  assert.ok(c.injections.every(args => args[5] === false));
+  for (const [active, focused] of [[false, true], [true, false], [false, false]]) {
+    c.tab.active = active;
+    c.win.focused = focused;
+    for (const action of ["inspect", "video", "scroll", "click", "fill"]) {
+      assert.ok((await c.execute(action, { selector: "#safe", text: "example" })).result.ok);
+      assert.equal(c.injections.at(-1)[5], true);
+    }
+    assert.equal((await c.execute("click", { selector: "#risk" })).error, "foreground_required");
+    assert.equal(c.injections.at(-1)[4], "");
+    assert.equal((await c.send("status")).pending, undefined);
+    assert.equal((await c.capture()).error, "tab_not_ready");
+    assert.equal(c.tab.active, active);
+    assert.equal(c.win.focused, focused);
+  }
+  c.tab.active = c.win.focused = true;
+  assert.ok((await c.capture()).result.data);
+  assert.ok(c.injections.filter(args => args[0] === "captureGuard").every(args => args[5] === false));
+  assert.ok((await c.execute("click", { selector: "#risk" })).result.approvalRequired);
+  const { ticket } = (await c.send("status")).pending;
+  c.tab.active = false;
+  assert.equal((await c.send("approve", { ticket })).decision, "invalid");
+  assert.equal(c.injections.some(args => args[0] === "approve"), false);
+});
+
+test("background opt-in survives hidden renewal and session restore, not release or a new pair", async () => {
+  const local = {}, memory = {};
+  const first = harness(local, memory);
+  assert.equal((await first.send("pair", { code, background: true })).capture, false);
+  await first.settled;
+  assert.deepEqual(local, { deviceKey: key });
+  assert.equal(memory.approval.background, true);
+  const restored = harness(local, memory);
+  restored.tab.active = restored.win.focused = false;
+  await restored.settled;
+  assert.ok((await restored.send("status")).connected);
+  await restored.renew();
+  assert.equal(restored.injections.length, 4);
+  assert.ok(restored.injections.every(args => args[0] === "guard" && args[5] === true));
+  assert.equal((await restored.send("release")).background, false);
+  assert.deepEqual(memory, {});
+  restored.tab.active = restored.win.focused = true;
+  assert.equal((await restored.send("pair")).background, false);
+});
+
+test("a temporary visibility mismatch pauses execution without revoking the tab", async () => {
+  const flags = {};
+  const c = harness({}, {}, flags);
+  await c.send("pair", { code, background: true });
+  await c.settled;
+  flags.hidden = true;
+  assert.equal((await c.execute("inspect")).error, "foreground_required");
+  await c.renew();
+  assert.ok((await c.send("status")).approved);
+  flags.hidden = false;
+  await c.tick();
+  assert.ok((await c.send("status")).connected);
+  c.tab.windowId++;
+  await assert.rejects(c.execute("inspect"), /unsafe_tab/);
+  assert.equal((await c.send("status")).approved, false);
 });

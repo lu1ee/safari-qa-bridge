@@ -57,9 +57,9 @@ async function authenticate(action, credential, s) {
 }
 
 // Only the device credential survives a browser restart. Never persist a bearer token.
-function newSession(tab, capture) {
+function newSession(tab, capture, background) {
   return { id: tab.id, windowId: tab.windowId, capture: capture === true,
-    epoch: 0, retry: 1000, busy: false, approved: false };
+    background: background === true, epoch: 0, retry: 1000, busy: false, approved: false };
 }
 
 function current(s) {
@@ -99,62 +99,122 @@ function unsafeTab(s) {
   throw new Error("unsafe_tab");
 }
 
-async function ready(s) {
+// Background access belongs to the approved tab. Pairing, capture and confirmation
+// never opt in, even when the user allows ordinary actions in a hidden tab.
+const backgroundActions = new Set(["inspect", "video", "click", "fill", "scroll", "guard"]);
+
+async function ready(s, action) {
   current(s);
   const [tab, win] = await Promise.all([
     browser.tabs.get(s.id), browser.windows.getLastFocused()
   ]).catch(() => unsafeTab(s));
   current(s);
-  if (tab.windowId !== s.windowId || !tab.url || !checkLocation(tab.url)) unsafeTab(s);
-  if (!win.focused || win.id !== s.windowId || !tab.active || tab.status !== "complete")
-    return null;
-  return tab.url;
+  if (tab.id !== s.id || tab.windowId !== s.windowId || !tab.url || !checkLocation(tab.url)) unsafeTab(s);
+  if (tab.status !== "complete") return null;
+  const background = !win.focused || win.id !== s.windowId || !tab.active;
+  if (background && !(s.approved && s.background && backgroundActions.has(action))) return null;
+  return { href: tab.url, background };
 }
 
-async function inject(s, href, action, selector = "") {
+async function inject(s, { href, background }, action, selector = "", text = "", ticket = "") {
   current(s);
   const [frame] = await browser.scripting.executeScript({
-    target: { tabId: s.id }, func: runOnPage, args: [action, selector, href]
+    target: { tabId: s.id }, func: runOnPage, args: [action, selector, href, text, ticket, background]
   }).catch(() => unsafeTab(s));
   current(s);
   if (!frame?.result || frame.result.blocked) unsafeTab(s);
   return frame.result;
 }
 
+// Only the popup sees the ticket. The page owns the exact control and any input text.
+function pendingAction(s) {
+  const p = s?.pending;
+  if (!p) return;
+  if (session !== s || !deviceKey || !s.approved || !s.token || s.token !== p.token ||
+      s.epoch !== p.epoch || Date.now() >= p.expiresAt) {
+    delete s.pending;
+    return;
+  }
+  return p;
+}
+
+async function decide(s, request) {
+  const p = pendingAction(s);
+  if (!p || p.ticket !== request.ticket) return "invalid";
+  if (request.type === "reject") {
+    delete s.pending;
+    return "rejected";
+  }
+  if (p.checking) return "invalid";
+  p.checking = true;
+  try {
+    // Check without taking a command from the server's delivery queue.
+    const auth = await post("check", {}, p.token);
+    const target = await ready(s);
+    if (auth.ok !== true || target?.href !== p.href || pendingAction(s) !== p) return "invalid";
+    delete s.pending;
+    s.executing = p;
+    const outcome = await inject(s, target, "approve", "", "", p.ticket);
+    return outcome.result?.ok === true ? "approved" : "failed";
+  } catch {
+    return "failed";
+  } finally {
+    if (s.pending === p) delete s.pending;
+    if (s.executing === p) delete s.executing;
+  }
+}
+
 async function execute(s, { action, args }) {
+  const interactive = action === "click" || action === "fill";
+  if (!interactive && !["scroll", "inspect", "video", "screenshot"].includes(action))
+    return { error: "invalid_action" };
+  if ((interactive || action === "scroll") && (pendingAction(s) || s.executing))
+    return { error: "approval_pending" };
   const epoch = s.epoch;
-  const href = await ready(s);
-  if (!href || epoch !== s.epoch) return { error: "tab_not_ready" };
-  if (action !== "screenshot") return inject(s, href, action, args?.selector);
+  const focus = s.focus;
+  const target = await ready(s, action);
+  if (!target || epoch !== s.epoch || focus !== s.focus) return { error: "tab_not_ready" };
+  const { href, background } = target;
+  if (interactive) {
+    const ticket = background ? "" : crypto.randomUUID();
+    const outcome = await inject(s, target, action, args?.selector, args?.text, ticket);
+    if (!outcome.approval) return outcome;
+    if (background) return { error: "foreground_required" };
+    if (epoch !== s.epoch || !s.token || s.expiresAt <= Date.now()) return { error: "tab_changed" };
+    const expiresAt = Math.min(Date.now() + 45000, s.expiresAt);
+    const { label, reason } = outcome.approval;
+    s.pending = { ticket, href, epoch, token: s.token, expiresAt, action, label, reason };
+    return { result: { approvalRequired: true, expiresAt } };
+  }
+  if (action !== "screenshot") return inject(s, target, action, args?.selector);
   if (!s.capture) return { error: "capture_not_allowed" };
 
-  if (!(await inject(s, href, "guard")).ok) return { error: "blocked_screen" };
-  if (await ready(s) !== href || epoch !== s.epoch) return { error: "tab_changed" };
+  if (!(await inject(s, target, "captureGuard")).ok) return { error: "capture_not_allowed" };
+  if ((await ready(s))?.href !== href || epoch !== s.epoch || focus !== s.focus) return { error: "tab_changed" };
   const image = await browser.tabs.captureVisibleTab(s.windowId, { format: "jpeg", quality: 75 });
-  if (await ready(s) !== href || epoch !== s.epoch) return { error: "tab_changed" };
-  if (!(await inject(s, href, "guard")).ok) return { error: "blocked_screen" };
-  if (await ready(s) !== href || epoch !== s.epoch) return { error: "tab_changed" };
+  if ((await ready(s))?.href !== href || epoch !== s.epoch || focus !== s.focus) return { error: "tab_changed" };
+  if (!(await inject(s, target, "captureGuard")).ok) return { error: "capture_not_allowed" };
+  if ((await ready(s))?.href !== href || epoch !== s.epoch || focus !== s.focus) return { error: "tab_changed" };
   if (!image.startsWith("data:image/jpeg;base64,/9j/") || image.length > 8000000)
     return { error: "unsupported_capture" };
   return { result: { data: image.split(",")[1], mimeType: "image/jpeg" } };
 }
 
 async function connect(s, credential) {
-  const href = await ready(s);
-  if (!href) return false;
-  await inject(s, href, "guard");
+  const target = await ready(s, "guard");
+  if (!target || !(await inject(s, target, "guard")).ok) return false;
   const auth = await authenticate("connect", credential, s);
   try {
-    if (await ready(s) !== href) return false;
-    await inject(s, href, "guard");
+    const latest = await ready(s, "guard");
+    if (latest?.href !== target.href || !(await inject(s, latest, "guard")).ok) return false;
     if (!s.approved) {
       if (!deviceKey) {
         await persist(() => browser.storage.local.set({ deviceKey: s.candidate }));
         current(s);
         deviceKey = s.candidate;
       }
-      const { id, windowId, capture } = s;
-      await persist(() => browser.storage.session?.set({ approval: { id, windowId, capture } }));
+      const { id, windowId, capture, background } = s;
+      await persist(() => browser.storage.session?.set({ approval: { id, windowId, capture, background } }));
       current(s);
       s.approved = true;
       browser.alarms.create(alarm, { periodInMinutes: 1 });
@@ -179,6 +239,7 @@ async function poll(s) {
   let delay = 650;
   try {
     if (!s.token || s.expiresAt - Date.now() <= 30000) {
+      delete s.pending;
       s.token = undefined;
       if (!await connect(s, deviceKey)) {
         delay = 3000;
@@ -197,6 +258,7 @@ async function poll(s) {
   } catch (error) {
     if (session !== s) return;
     if (error.message === "denied") return await rejectCredential(s);
+    delete s.pending;
     s.token = undefined;
     delay = s.retry;
     s.retry = Math.min(s.retry * 2, 30000);
@@ -206,11 +268,11 @@ async function poll(s) {
   }
 }
 
-async function pair(code, capture) {
+async function pair(code, capture, background) {
   if (session || forgetting) return;
   if (!deviceKey && !hex64(code)) return "서버에서 발급한 64자리 코드를 확인하세요.";
   notice = "";
-  const s = session = newSession({}, capture);
+  const s = session = newSession({}, capture, background);
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     current(s);
@@ -253,7 +315,7 @@ async function restore() {
   deviceKey = key;
   const approval = (await browser.storage.session?.get("approval"))?.approval;
   if (!Number.isInteger(approval?.id) || !Number.isInteger(approval.windowId)) return;
-  session = newSession(approval, approval.capture);
+  session = newSession(approval, approval.capture, approval.background);
   session.approved = true;
   void poll(session);
 }
@@ -264,11 +326,16 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
       sender.tab) return;
   await restored;
   let error;
-  if (request.type === "pair") error = await pair(request.code, request.capture);
+  if (request.type === "pair") error = await pair(request.code, request.capture, request.background);
   if (request.type === "release") await release(session);
   if (request.type === "disconnect") await forget();
-  return { connected: !!session?.token && session.expiresAt > Date.now(), trusted: !!deviceKey,
-    approved: !!session?.approved, capture: !!session?.capture,
+  let decision;
+  if (request.type === "approve" || request.type === "reject") decision = await decide(session, request);
+  const p = pendingAction(session);
+  const pending = p && !p.checking ? { ticket: p.ticket, action: p.action, label: p.label,
+    reason: p.reason, expiresAt: p.expiresAt, tabId: session.id } : undefined;
+  return { pending, decision, connected: !!session?.token && session.expiresAt > Date.now(), trusted: !!deviceKey,
+    approved: !!session?.approved, capture: !!session?.capture, background: !!session?.background,
     expiresAt: session?.expiresAt, error: error || notice };
 });
 
@@ -287,12 +354,16 @@ browser.tabs.onUpdated.addListener(async (id, change) => {
   if (change.url || change.status) s.epoch++;
   if (change.url && !checkLocation(change.url)) await release(s);
   else if (change.status === "complete" || change.url) {
-    void ready(s).then(href => href && inject(s, href, "guard")).catch(() => {});
+    void ready(s, "guard").then(target => target && inject(s, target, "guard")).catch(() => {});
   }
 });
 browser.tabs.onActivated.addListener(({ windowId }) => {
   if (windowId === session?.windowId) session.epoch++;
 });
-browser.windows.onFocusChanged.addListener(() => {
-  if (session) session.epoch++;
+browser.windows.onFocusChanged.addListener(windowId => {
+  // Safari may temporarily report WINDOW_ID_NONE while opening its own popup.
+  // A different browser window invalidates the ticket, even if focus returns.
+  if (!session) return;
+  session.focus = (session.focus || 0) + 1;
+  if (windowId !== browser.windows.WINDOW_ID_NONE && windowId !== session.windowId) session.epoch++;
 });

@@ -10,80 +10,208 @@ function checkLocation(href) {
   }
 }
 
-function runOnPage(action, selector, expectedHref) {
-  if (location.href !== expectedHref || location.origin !== "http://localhost:3000" ||
-      window !== window.top || document.visibilityState !== "visible") return { blocked: true };
-  const sensitive = 'iframe,frame,object,embed,textarea,[contenteditable]:not([contenteditable="false"]),input:not([type=hidden]):not([type=range]):not([type=checkbox]):not([type=radio]):not([type=search]),input[autocomplete]:not([autocomplete=off]),[data-sensitive],[data-private]';
-  const unsafe = /log[-_ ]?in|sign[-_ ]?(in|up|out)|checkout|payment|purchase|password|credit card|billing|delete|subscribe|unlock|buy|로그인|결제|삭제|구매|비밀번호|구독/i;
-  const visible = el => el.getClientRects().length > 0 &&
+function runOnPage(action, selector, expectedHref, text = "", ticket = "", allowBackground = false) {
+  const invalid = { error: "approval_invalid" };
+  const foregroundRequired = { error: "foreground_required" };
+  const foreground = () => allowBackground === false && document.visibilityState === "visible";
+  const approving = action === "approve";
+  const pending = globalThis.__qaPending;
+  if (approving || action === "click" || action === "fill" || action === "cancel") {
+    delete globalThis.__qaPending;
+    if (pending) clearTimeout(pending.timer);
+  }
+  if (action === "cancel") return { result: { ok: true } };
+
+  const controls = "button,[role=button],[role=tab],a[href],[role=link],summary";
+  const fields = "input,textarea";
+  const visible = el => el.isConnected && el.getClientRects().length > 0 &&
     el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) &&
     el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0;
-  if (document.querySelector('input[type=password],[data-sensitive],[data-private]') ||
-      [...document.querySelectorAll(sensitive)].some(visible) || unsafe.test(document.title) ||
-      [...document.querySelectorAll('h1,[role=dialog],dialog[open]')].some(el => unsafe.test(el.innerText)))
-    return { blocked: true };
+  const blocked = /log[-_ ]?in|sign[-_ ]?(in|up)|password|passcode|one[-_ ]?time|otp|credit[-_ ]?card|card[-_ ]?(number|holder|expiry)|\b(?:cc-|cvc|cvv|pin\b)|security code|secret|token|로그인|비밀번호|인증번호|카드\s*(번호|정보)|회원가입/i;
+  const danger = /delete|remove|erase|destroy|cancel|reset|discard|unsubscribe|subscribe|purchase|checkout|payment|\bpay\b|buy|(?<![a-z])order|billing|wallet|donate|charge|transfer|upgrade|unlock|account|profile|settings|sign[-_ ]?out|logout|save|update|change|apply|submit|publish|\bpost\b|send|share|upload|confirm|accept|agree|invite|disconnect|revoke|disable|enable|install|삭제|제거|탈퇴|초기화|취소|결제|구매|주문|충전|송금|구독|해지|계정|프로필|설정|로그아웃|변경|수정|저장|등록|게시|전송|보내기|공유|업로드|제출|확인|동의|승인|신청|해제/i;
+  // Generic verbs in a page title need context. Keep the stricter rule on the target itself.
+  const sensitiveTitle = /delete|erase|destr(?:oy|uction)|refund|subscription|purchase|checkout|payment|billing|wallet|account|profile|settings|transfer|삭제|탈퇴|환불|구독|결제|구매|계정|프로필|설정|송금/i;
+  const attrs = el => ["id", "name", "aria-label", "title", "placeholder", "autocomplete",
+    "data-testid", "data-qa", "class", "onclick"].map(name => el.getAttribute(name) || "").join(" ");
+  const fieldLabel = el => [...(el.labels || [])].map(label => label.innerText).join(" ");
+  const fieldInfo = el => attrs(el) + " " + fieldLabel(el);
+  const editable = el => el.tagName === "TEXTAREA" ||
+    (el.tagName === "INPUT" && ["text", "search"].includes(el.type));
+  const unavailable = el => el.closest("[disabled],[aria-disabled=true],[inert],[hidden],[aria-hidden=true]") ||
+    el.matches(":disabled") || el.readOnly;
 
+  function protectedScreen() {
+    if (location.href !== expectedHref || location.origin !== "http://localhost:3000" ||
+        window !== window.top || !safeDestination(location.href)) return true;
+    if (document.querySelector('input[type=password],[data-sensitive],[data-private]') ||
+        [...document.querySelectorAll('iframe,frame,object,embed,[contenteditable]:not([contenteditable="false"])')].some(visible) ||
+        blocked.test(document.title) || /checkout|payment|결제/i.test(document.title) ||
+        [...document.querySelectorAll('h1,[role=dialog],dialog[open]')].some(el =>
+          blocked.test(el.innerText) || /checkout|payment|결제/i.test(el.innerText))) return true;
+    return [...document.querySelectorAll(fields)].some(el => visible(el) &&
+      ((!editable(el) && !["range", "checkbox", "radio", "button", "submit", "reset"].includes(el.type)) ||
+       blocked.test(fieldInfo(el)) || /email|phone|address|birth|주민|전화|주소|이메일/i.test(fieldInfo(el)) ||
+       !["", "off", "on"].includes(el.getAttribute("autocomplete") || "")));
+  }
+
+  if (protectedScreen()) return approving ? invalid : { blocked: true };
+  if (!foreground() && (allowBackground !== true || !["visible", "hidden"].includes(document.visibilityState) ||
+      approving || action === "captureGuard")) return foregroundRequired;
+  if (approving && (!pending || pending.ticket !== ticket || pending.href !== expectedHref ||
+      pending.expires <= Date.now() || pending.action !== "click")) return invalid;
   if (action === "guard") return { ok: true };
+  if (action === "captureGuard") {
+    return list(true).some(el => el.value) ? { error: "capture_not_allowed" } : { ok: true };
+  }
   if (action === "video") {
     return { result: [...document.querySelectorAll("video")].slice(0, 20).map(video => ({
       time: video.currentTime, paused: video.paused, width: video.videoWidth,
       duration: Number.isFinite(video.duration) ? video.duration : null
     })) };
   }
-  const approved = /^(?:play|pause|mute|unmute|previous|prev|next|close|back|forward|home|refresh|재생|일시정지|일시 정지|음소거|음소거 해제|이전|다음|닫기)$/i;
-  function safeLabel(el) {
-    if (!el.matches('button,[role="button"],[role="tab"]') ||
-        el.closest('a,form,[disabled],[aria-disabled=true],[inert],[hidden],[aria-hidden=true]') ||
-        el.form || el.hasAttribute("formaction") || el.hasAttribute("onclick")) return null;
-    const labels = [el.innerText, el.getAttribute("aria-label"), el.title,
-      el.getAttribute("data-testid"), el.getAttribute("data-qa")].map(x => (x || "").trim());
-    if (labels.some(x => unsafe.test(x))) return null;
-    return approved.test(labels[0]) ? labels[0] : null;
+
+  function label(el) {
+    const value = (el.getAttribute("aria-label") || (editable(el) ?
+      fieldLabel(el) || el.getAttribute("placeholder") : el.innerText) || el.getAttribute("title") || "").trim();
+    return /^[\p{L}\p{M}][\p{L}\p{M} \-]{0,39}$/u.test(value) && !blocked.test(value) ? value : "";
   }
+
+  function safeDestination(raw) {
+    try {
+      const url = new URL(raw, document.baseURI || location.href);
+      const path = decodeURIComponent(url.pathname + url.search + url.hash);
+      return url.origin === location.origin && !url.username && !url.password &&
+        !blocked.test(path) && !/%[0-9a-f]{2}|register|sign[-_ ]?out|\b(?:oauth2?|auth)(?:\b|entication)|checkout|payment|billing|wallet|account|settings|profile|purchase|subscribe|order|결제/i.test(path);
+    } catch { return false; }
+  }
+
+  function policy(el, fill) {
+    const form = el.form || el.closest("form");
+    const destination = el.closest("a")?.getAttribute("href");
+    const context = el.closest('dialog,[role=dialog],[role=alertdialog]');
+    const formInfo = form ? attrs(form) + " " + form.innerText + " " + form.getAttribute("action") : "";
+    const info = [attrs(el), fill ? fieldLabel(el) : el.innerText, destination, formInfo,
+      context?.innerText, el.getAttribute("formaction")].join(" ");
+    if (unavailable(el) || blocked.test(info) || el.closest("[download],[ping],[target]:not([target=_self])") ||
+        el.hasAttribute("formtarget") || (form && form.hasAttribute("target")) ||
+        [destination, form?.getAttribute("action"), el.getAttribute("formaction")].some(url =>
+          url != null && !safeDestination(url))) return { denied: true };
+    if (fill) return { denied: !editable(el) || danger.test(info) || sensitiveTitle.test(document.title) };
+    if (!el.matches(controls) || editable(el) || el.closest("label") ||
+        el.querySelector("input,textarea,select,button,a[href]")) return { denied: true };
+    if (form && el.tagName === "BUTTON" && el.type !== "button") return { reason: "폼 제출 또는 초기화" };
+    if (danger.test(info) || sensitiveTitle.test(document.title)) return { reason: "결제, 삭제, 전송 또는 상태 변경 가능성" };
+    if (el.hasAttribute("onclick") || !label(el)) return { reason: "동작이 명확하지 않은 컨트롤" };
+    return {};
+  }
+
+  function list(fill) {
+    return [...document.querySelectorAll(fill ? fields : controls)]
+      .filter(el => el instanceof HTMLElement && visible(el) && (!fill || editable(el)));
+  }
+
+  function describe(fill) {
+    const elements = list(fill);
+    const names = elements.map(label);
+    return elements.slice(0, 200).flatMap((el, index) => {
+      const { denied, reason } = policy(el, fill);
+      if (denied) return [];
+      const name = names[index];
+      const item = { selector: (fill ? "field:" : "item:") + (index + 1), requiresApproval: !!reason };
+      if (name) item.label = name;
+      if (name && names.indexOf(name) === names.lastIndexOf(name)) item.labelSelector = "label:" + name;
+      return [item];
+    });
+  }
+
   if (action === "inspect") {
-    const controls = [...document.querySelectorAll('button,[role=button],[role=tab]')]
-      .slice(0, 200).filter(el => el.getClientRects().length).map(safeLabel).filter(Boolean);
-    return { result: { width: innerWidth, height: innerHeight, scrollY,
+    return { result: { visibilityState: document.visibilityState, width: innerWidth, height: innerHeight, scrollY,
       pageHeight: document.documentElement.scrollHeight,
-      videos: document.querySelectorAll("video").length, controls } };
+      videos: document.querySelectorAll("video").length, controls: describe(false), fields: describe(true) } };
   }
-  if (action !== "click" && action !== "scroll") return { error: "invalid_action" };
-  if (action === "click" && typeof selector === "string" && selector.startsWith("label:")) {
-    const label = selector.slice(6);
-    const controls = [...document.querySelectorAll('button,[role=button],[role=tab]')]
-      .filter(el => visible(el) && safeLabel(el) === label);
-    if (controls.length !== 1) return { error: "expected_one_match" };
-    return click(controls[0]);
+  if (!["click", "fill", "scroll", "approve"].includes(action)) return { error: "invalid_action" };
+
+  function resolve(value) {
+    if (typeof value !== "string" || !value.trim() || value.length > 512) return { error: "unsafe_selector" };
+    if (/^(item|field):[1-9][0-9]*$/.test(value)) {
+      const el = list(value.startsWith("field:"))[Number(value.split(":")[1]) - 1];
+      return el ? { el } : { error: "missing_item" };
+    }
+    let matches;
+    if (value.startsWith("label:") && value.length > 6) {
+      matches = list(action === "fill").filter(el => label(el) === value.slice(6));
+    } else {
+      if (!/^(?:[\w.# >-]|\[(?:data-testid|data-qa|aria-label|role)=["'][\w 가-힣-]+["']\])+$/u.test(value))
+        return { error: "unsafe_selector" };
+      try { matches = document.querySelectorAll(value); }
+      catch { return { error: "invalid_selector" }; }
+    }
+    return matches.length === 1 ? { el: matches[0] } : { error: "expected_one_match" };
   }
-  if (action === "scroll" && /^item:[1-9][0-9]*$/.test(selector)) {
-    const items = [...document.querySelectorAll('button,[role=button]')].filter(visible);
-    const item = items[Number(selector.slice(5)) - 1];
-    if (!item) return { error: "missing_item" };
-    item.scrollIntoView({ block: "center", behavior: "instant" });
-    return { result: { ok: true } };
-  }
-  // Exclude CSS pseudo-classes and attribute probes for secrets, URLs and input values.
-  if (typeof selector !== "string" || !selector.trim() || selector.length > 512 ||
-      !/^(?:[\w.# >-]|\[(?:data-testid|data-qa|aria-label|role)=["'][\w 가-힣-]+["']\])+$/u.test(selector))
-    return { error: "unsafe_selector" };
-  let matches;
-  try { matches = document.querySelectorAll(selector); }
-  catch { return { error: "invalid_selector" }; }
-  if (matches.length !== 1) return { error: "expected_one_match" };
-  const el = matches[0];
-  if (!(el instanceof HTMLElement) || !el.getClientRects().length) return { error: "hidden" };
+
+  const { el, error } = approving ? pending : resolve(selector);
+  if (error) return { error };
+  if (!(el instanceof HTMLElement) || !visible(el)) return approving ? invalid : { error: "hidden" };
   if (action === "scroll") {
     el.scrollIntoView({ block: "center", behavior: "instant" });
     return { result: { ok: true } };
   }
-  return click(el);
-  function click(el) {
+
+  function hitTarget() {
     const rect = el.getBoundingClientRect();
     const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    if (!safeLabel(el) || !hit || !el.contains(hit) || hit.closest("a,input,select,textarea") ||
-        !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }))
-      return { error: "unsafe_click" };
+    return hit && el.contains(hit) && (hit === el || hit.closest(controls + ",input,textarea,select") === el);
+  }
+  const fill = action === "fill";
+  const { denied, reason } = policy(el, fill);
+  if (reason && !foreground()) return foregroundRequired;
+  if (denied || !hitTarget()) return approving ? invalid : { error: fill ? "unsafe_fill" : "unsafe_click" };
+  if (fill) {
+    if (typeof text !== "string") return { error: "unsafe_fill" };
+    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value").set.call(el, text);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+    return { result: { ok: true } };
+  }
+  if (!reason && !approving) {
     el.click();
     return { result: { ok: true } };
+  }
+  if (!reason || !ticket) return approving ? invalid : { error: "approval_required" };
+  return confirmClick();
+
+  async function confirmClick() {
+    const form = el.form || el.closest("form");
+    const parent = el.parentElement;
+    const context = el.closest('dialog,[role=dialog],[role=alertdialog]') || form || parent;
+    const snapshot = () => JSON.stringify([location.href, document.baseURI, el.outerHTML,
+      document.title, context?.innerText, context?.id, form?.outerHTML,
+      Array.from(form?.elements || [], field => [field.outerHTML, field.value, field.checked,
+        Array.from(field.selectedOptions || [], option => option.value)])]);
+    const state = snapshot();
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(state));
+    const fingerprint = new Uint8Array(digest).join(".");
+    if (!foreground()) return foregroundRequired;
+    const current = policy(el, false);
+    if (protectedScreen() || !visible(el) || !hitTarget() || current.denied || current.reason !== reason ||
+        state !== snapshot() || parent !== el.parentElement || form !== (el.form || el.closest("form"))) return invalid;
+    if (approving) {
+      if (pending.fingerprint !== fingerprint || pending.parent !== parent || pending.form !== form ||
+          pending.context !== context || pending.expires <= Date.now()) return invalid;
+      el.click();
+      return { result: { ok: true } };
+    }
+    return remember({ action, ticket, el, form, parent, context, fingerprint, href: expectedHref,
+      expires: Date.now() + 45000 });
+  }
+
+  // Retain only the digest of form state. The timer must not close over raw form data.
+  function remember(entry) {
+    globalThis.__qaPending = entry;
+    entry.timer = setTimeout(() => {
+      if (globalThis.__qaPending === entry) delete globalThis.__qaPending;
+    }, 45000);
+    return { approval: { label: label(el) || "이름 없는 컨트롤", reason } };
   }
 }

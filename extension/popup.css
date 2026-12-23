@@ -12,5 +12,15 @@ input { margin: 5px 0 10px; border: 1px solid #8889; }
 button { background: #095bbc; border: 0; color: white; font-weight: 600; }
 button:disabled { opacity: .6; }
 #stop { background: transparent; color: light-dark(#ac3544, #ff929b); margin-top: 6px; }
-#message:empty { display: none; }
-#capture { width: auto; vertical-align: middle; }
+#decision:empty, #message:empty { display: none; }
+form > label { display: block; }
+input[type=checkbox] { width: auto; vertical-align: middle; }
+#limits { margin-top: 0; }
+#approval { border-inline-start: 3px solid #cd8014; padding-inline-start: 12px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+h2 { margin: 0; font-size: 15px; }
+#remaining { font-variant-numeric: tabular-nums; color: light-dark(#844900, #ffca7a); }
+#target { font-weight: 600; unicode-bidi: isolate; overflow-wrap: anywhere; }
+#reject { background: #8883; color: inherit; }
+#approve { background: light-dark(#984508, #ffc07b); color: light-dark(white, #3a1b01); }
+button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }

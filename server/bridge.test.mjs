@@ -87,14 +87,20 @@ async function fixture(t, timeout = 10000, home = temporaryHome(t)) {
     advance: ms => { time += ms } }
 }
 
-test('stdio handshake, seven tools, closed argument schemas and one delivery per command', async t => {
+test('stdio handshake, eight tools, closed argument schemas and one delivery per command', async t => {
   const { rpc, input, call, post, pair } = await fixture(t)
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18' })).result
   assert.equal(init.protocolVersion, '2025-06-18')
-  assert.equal(init.serverInfo.version, '0.2.0')
+  assert.equal(init.serverInfo.version, '0.4.0')
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   assert.deepEqual((await rpc('ping')).result, {})
-  assert.equal((await rpc('tools/list')).result.tools.length, 7)
+  const { tools } = (await rpc('tools/list')).result
+  assert.equal(tools.length, 8)
+  assert.ok(!tools.some(tool => tool.name.includes('approv')))
+  const fill = tools.find(tool => tool.name === 'safari_fill')
+  assert.deepEqual(fill.inputSchema.required, ['selector', 'text'])
+  assert.equal(fill.inputSchema.properties.text.maxLength, 2000)
+  assert.equal(fill.inputSchema.additionalProperties, false)
   assert.equal((await rpc('unknown')).error.code, -32601)
   assert.equal((await call('inspect')).isError, true)
   await pair()
@@ -254,4 +260,62 @@ test('reject symbolic links for the private directory or device', async t => {
   close()
   symlinkSync(second, join(directory, 'device.json'))
   await assert.rejects(startBridge({ home: second, port: 0 }), /Unsafe device file/)
+})
+
+test('fill validates arguments, never echoes data and cannot grant approval', async t => {
+  const { call, post, pair, directory } = await fixture(t)
+  await pair()
+  const selector = '#field'
+  for (const args of [{ selector }, { selector, text: null }, { selector, text: 3 },
+    { selector, text: '\0' }, { selector, text: 'x'.repeat(2001) },
+    { selector, text: '', approved: true }, { text: 'x' }]) {
+    assert.ok((await call('fill', args)).isError)
+  }
+  assert.ok((await call('approve')).isError)
+  assert.ok((await call('approval')).isError)
+  assert.equal((await post('/poll')).data.command, null)
+  const sample = 'test-only-value'
+  const approval = { approvalRequired: true, expiresAt: Date.now() + 30000 }
+  for (const [value, outcome, expected] of [
+    ['', { result: { ok: true } }, { ok: true }],
+    ['x'.repeat(2000), { result: approval }, approval],
+    [sample, { result: { ok: true, value: sample } }, { error: 'execution_failed' }],
+    [sample, { result: { ...approval, label: sample } }, { error: 'execution_failed' }],
+    [sample, { error: sample }, { error: 'Safari rejected or failed the command' }],
+    ...['approval_pending', 'approval_invalid', 'unsafe_fill', 'unsafe_link', 'foreground_required'].map(error =>
+      [sample, { error }, { error }]),
+  ]) {
+    const response = call('fill', { selector, text: value })
+    const { command } = (await post('/poll')).data
+    assert.equal(command.action, 'fill')
+    assert.ok(command.args.text === value && command.args.selector === selector)
+    assert.equal((await post('/result', { id: command.id, ...outcome })).status, 200)
+    const result = await response
+    assert.ok(!JSON.stringify(result).includes(sample))
+    assert.deepEqual(JSON.parse(result.content[0].text), expected)
+    assert.equal((await post('/poll')).data.command, null)
+  }
+  assert.ok(!readFileSync(join(directory, 'device.json'), 'utf8').includes(sample))
+})
+
+test('approval preflight checks a live bearer without taking work or refreshing heartbeat', async t => {
+  const { post, pair, call, advance } = await fixture(t)
+  assert.equal((await post('/check')).status, 401)
+  const { token } = await pair()
+  assert.equal((await post('/check', { approve: true })).status, 400)
+  assert.equal((await post('/check', {}, other)).status, 403)
+  const pending = call('click', { selector: 'item:1' })
+  assert.deepEqual((await post('/check')).data, { ok: true })
+  const { id } = (await post('/poll')).data.command
+  const result = { approvalRequired: true, expiresAt: Date.now() + 30000 }
+  assert.equal((await post('/result', { id, result })).status, 200)
+  assert.deepEqual(JSON.parse((await pending).content[0].text), result)
+  advance(14000)
+  assert.equal((await post('/check')).status, 200)
+  advance(1000)
+  assert.equal((await post('/check')).status, 401)
+  await pair()
+  assert.equal((await post('/check', {}, { Authorization: 'Bearer ' + token })).status, 401)
+  await call('disconnect')
+  assert.equal((await post('/check')).status, 401)
 })

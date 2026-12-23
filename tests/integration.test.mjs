@@ -1,4 +1,4 @@
-import { webcrypto } from 'node:crypto'
+import { pageFixture } from './page-fixture.mjs'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs'
@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import vm from 'node:vm'
 import { startBridge } from '../server/bridge.mjs'
 
-test('extension pairs, reads a video, pauses on tab switch and revokes through the HTTP server', async t => {
+async function fixture(t) {
   const home = mkdtempSync(join(tmpdir(), 'safari-ext-it-'))
   let bridge = await startBridge({ home, port: 0 })
   const storage = () => {
@@ -18,8 +18,9 @@ test('extension pairs, reads a video, pauses on tab switch and revokes through t
       remove: async key => state.delete(key),
     }
   }
-  let timer
+  let timer, closed = false
   t.after(() => {
+    closed = true
     clearTimeout(timer)
     bridge.close()
     rmSync(home, { recursive: true, force: true })
@@ -28,26 +29,48 @@ test('extension pairs, reads a video, pauses on tab switch and revokes through t
   const origin = 'safari-web-extension://00000000-1234-4321-abcd-1234567890ab'
   const runtime = { id: 'test', getURL: file => origin + '/' + file, onMessage: event() }
   const tab = { id: 1, windowId: 7, active: true, url: 'http://localhost:3000/demo', status: 'complete' }
+  const otherTab = { ...tab, id: 2, active: false }
+  const win = { id: tab.windowId, focused: true }
+  const injections = []
+  let captures = 0
   const browser = {
     storage: { local: storage(), session: storage() },
     alarms: { onAlarm: event(), create() {}, clear() {} },
-    runtime, windows: { getLastFocused: async () => ({ id: 7, focused: true }), onFocusChanged: event() },
-    tabs: { query: async () => [tab], get: async () => tab, onUpdated: event(), onRemoved: event(), onActivated: event() },
+    runtime, windows: { getLastFocused: async () => win, onFocusChanged: event() },
+    tabs: {
+      query: async () => [tab.active ? tab : otherTab],
+      get: async id => [tab, otherTab].find(candidate => candidate.id === id),
+      captureVisibleTab: async () => { captures++; return 'data:image/jpeg;base64,/9j/2Q==' },
+      onUpdated: event(), onRemoved: event(), onActivated: event(),
+    },
     scripting: { executeScript: async ({ func, args, target }) => {
+      injections.push({ id: target.tabId, action: args[0], background: args[5] })
       assert.equal(target.tabId, tab.id)
-      return [{ result: func(...args) }]
+      const run = vm.runInContext('(' + func.toString() + ')', page)
+      return [{ result: await run(...args) }]
     } }
   }
-  const document = { title: 'New', visibilityState: 'visible', querySelector: () => null,
-    querySelectorAll: s => s === 'video' ? [{ currentTime: 3, paused: false, videoWidth: 1920, duration: 22 }] : [] }
-  const window = {}
-  window.top = window
+  const dom = pageFixture(tab.url)
+  const { document } = dom.globals
+  const query = document.querySelectorAll.bind(document)
+  document.querySelectorAll = s => s === 'video'
+    ? [{ currentTime: 3, paused: false, videoWidth: 1920, duration: 22 }] : query(s)
+  const sample = 'fixture-only-input'
+  const page = vm.createContext({
+    ...dom.globals,
+    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
+  })
+  let echoed = false
   const code = readFileSync(join(home, '.safari-qa', 'pair-code'), 'utf8').trim()
   const context = vm.createContext({
-    browser, URL, document, window, TextEncoder, crypto: webcrypto, location: new URL(tab.url), AbortSignal, clearTimeout,
-    setTimeout(callback) { return timer = setTimeout(callback, 10) },
+    browser, URL, AbortSignal, clearTimeout, TextEncoder, crypto: dom.globals.crypto,
+    setTimeout(callback) {
+      if (closed) return
+      return timer = setTimeout(callback, 10)
+    },
     fetch(url, opts) {
       assert.ok(!opts.body.includes(code))
+      if (new URL(url).pathname === '/result') echoed ||= opts.body.includes(sample)
       assert.equal(new URL(url).origin, 'http://127.0.0.1:47831')
       return fetch(bridge.url + new URL(url).pathname, { ...opts, headers: { ...opts.headers, origin } })
     }
@@ -56,22 +79,80 @@ test('extension pairs, reads a video, pauses on tab switch and revokes through t
     vm.runInContext(readFileSync(new URL('../extension/' + f + '.js', import.meta.url), 'utf8'), context)
   }
   const msg = request => runtime.onMessage.fire(request, { id: runtime.id, url: runtime.getURL('popup.html') })
-  assert.equal((await msg({ type: 'pair', code })).connected, true)
+  async function restart() {
+    bridge.close()
+    bridge = await startBridge({ home, port: 0 })
+    return bridge
+  }
+  async function reconnected() {
+    for (let i = 0; i < 100; i++) {
+      if (JSON.parse(bridge.call('safari_status').content[0].text).paired) return
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    assert.fail('Extension failed to reconnect')
+  }
+  return { bridge, browser, dom, tab, otherTab, win, msg, code, sample, injections, restart, reconnected,
+    captures: () => captures, echoed: () => echoed }
+}
+
+test('extension pairs, handles input and popup approval, resumes and revokes via HTTP', async t => {
+  const env = await fixture(t)
+  const { browser, dom, tab, msg, code, sample, echoed } = env
+  let { bridge } = env
+  const initial = await msg({ type: 'pair', code })
+  assert.equal(initial.connected, true)
+  assert.equal(initial.background, false)
   const video = await bridge.call('safari_video')
   assert.deepEqual(JSON.parse(video.content[0].text), [{ time: 3, paused: false, width: 1920, duration: 22 }])
+  dom.focus(dom.input)
+  const fill = await bridge.call('safari_fill', { selector: 'field:1', text: sample })
+  assert.ok(!JSON.stringify(fill).includes(sample))
+  assert.deepEqual(JSON.parse(fill.content[0].text), { ok: true })
+  assert.ok(dom.input.value === sample)
+  assert.ok(!echoed())
+  for (const store of [browser.storage.local, browser.storage.session])
+    assert.ok(!JSON.stringify(await store.get()).includes(sample))
+
+  dom.focus(dom.button)
+  dom.button.innerText = 'Delete'
+  const click = () => bridge.call('safari_click', { selector: 'item:1' })
+  async function requestApproval() {
+    const payload = JSON.parse((await click()).content[0].text)
+    assert.deepEqual(Object.keys(payload).sort(), ['approvalRequired', 'expiresAt'])
+    assert.equal(payload.approvalRequired, true)
+    const { pending } = await msg({ type: 'status' })
+    assert.ok(pending.ticket && pending.expiresAt === payload.expiresAt)
+    return pending.ticket
+  }
+  const first = await requestApproval()
+  assert.equal(dom.button.clicks, 0)
+  assert.ok((await bridge.call('safari_approve', { ticket: first })).isError)
+  assert.deepEqual(JSON.parse((await click()).content[0].text), { error: 'approval_pending' })
+  assert.equal((await msg({ type: 'reject', ticket: first })).decision, 'rejected')
+  assert.equal(dom.button.clicks, 0)
+  const ticket = await requestApproval()
+  assert.equal((await msg({ type: 'approve', ticket })).decision, 'approved')
+  assert.equal(dom.button.clicks, 1)
+  assert.equal((await msg({ type: 'approve', ticket })).decision, 'invalid')
+  assert.equal(dom.button.clicks, 1)
+  dom.button.innerText = 'Next'
   tab.active = false
-  assert.equal((await bridge.call('safari_video')).isError, true)
+  assert.deepEqual(JSON.parse((await bridge.call('safari_video')).content[0].text), { error: 'tab_not_ready' })
   tab.active = true
   assert.equal((await bridge.call('safari_video')).isError, false)
+  // A ticket issued before a server restart cannot authorize a click in the new session.
+  dom.button.innerText = 'Delete'
+  const stale = await requestApproval()
+  bridge = await env.restart()
+  const decision = (await msg({ type: 'approve', ticket: stale })).decision
+  assert.ok(['invalid', 'failed'].includes(decision))
+  assert.equal(dom.button.clicks, 1)
+  dom.button.innerText = 'Next'
   // Losing the server leaves the tab approved. No popup action or code is required.
-  bridge.close()
-  bridge = await startBridge({ home, port: 0 })
-  for (let i = 0; i < 100 && !JSON.parse(bridge.call('safari_status').content[0].text).paired; i++)
-    await new Promise(resolve => setTimeout(resolve, 20))
+  await env.reconnected()
   assert.equal((await bridge.call('safari_video')).isError, false)
   assert.equal((await msg({ type: 'release' })).trusted, true)
-  bridge.close()
-  bridge = await startBridge({ home, port: 0 })
+  bridge = await env.restart()
   assert.equal((await msg({ type: 'pair' })).connected, true)
   assert.equal((await bridge.call('safari_video')).isError, false)
   assert.equal((await msg({ type: 'disconnect' })).connected, false)
@@ -80,4 +161,66 @@ test('extension pairs, reads a video, pauses on tab switch and revokes through t
   assert.equal((await bridge.call('safari_video')).isError, true)
   assert.equal(JSON.parse(bridge.call('safari_status').content[0].text).remembered, false)
   assert.equal((await msg({ type: 'pair', code })).connected, false)
+})
+
+test('background opt-in stays with the approved tab and excludes sensitive actions and capture', async t => {
+  const env = await fixture(t)
+  const { dom, browser, tab, otherTab, win, msg, code, injections, sample } = env
+  let { bridge } = env
+  const call = async (name, args) => JSON.parse((await bridge.call('safari_' + name, args)).content[0].text)
+  const paired = await msg({ type: 'pair', code, background: true, capture: true })
+  assert.ok(paired.connected && paired.background && paired.capture)
+  assert.equal((await call('inspect')).visibilityState, 'visible')
+  assert.ok(injections.every(entry => entry.background !== true))
+  assert.ok((await call('inspect', { background: true })).error)
+
+  function activate(target) {
+    tab.active = target === tab
+    otherTab.active = target === otherTab
+    dom.globals.document.visibilityState = tab.active ? 'visible' : 'hidden'
+    browser.tabs.onActivated.fire({ tabId: target.id, windowId: win.id })
+  }
+  activate(otherTab)
+  const start = injections.length
+  const item = { selector: 'item:1' }
+  assert.equal((await call('inspect')).visibilityState, 'hidden')
+  assert.equal((await call('video'))[0].time, 3)
+  assert.deepEqual(await call('scroll', item), { ok: true })
+  assert.ok(dom.button.scrolled)
+  assert.deepEqual(await call('click', item), { ok: true })
+  assert.equal(dom.button.clicks, 1)
+  dom.focus(dom.input)
+  assert.deepEqual(await call('fill', { selector: 'field:1', text: sample }), { ok: true })
+  assert.ok(dom.input.value === sample && !env.echoed())
+  dom.focus(dom.button)
+  dom.button.innerText = 'Delete'
+  assert.deepEqual(await call('click', item), { error: 'foreground_required' })
+  assert.equal(dom.button.clicks, 1)
+  assert.ok(!(await msg({ type: 'status' })).pending)
+  assert.deepEqual(await call('screenshot'), { error: 'tab_not_ready' })
+  assert.equal(env.captures(), 0)
+  assert.ok(injections.slice(start).every(entry => entry.background === true))
+
+  bridge = await env.restart()
+  await env.reconnected()
+  assert.equal((await call('inspect')).visibilityState, 'hidden')
+  assert.ok((await msg({ type: 'status' })).background)
+  assert.ok(injections.every(entry => entry.id === tab.id))
+  activate(tab)
+  win.focused = false
+  browser.windows.onFocusChanged.fire(-1)
+  assert.equal((await call('video'))[0].time, 3)
+  assert.equal(injections.at(-1).background, true)
+  assert.deepEqual(await call('click', item), { error: 'foreground_required' })
+  assert.equal(dom.button.clicks, 1)
+  win.focused = true
+  browser.windows.onFocusChanged.fire(win.id)
+  assert.equal((await call('inspect')).visibilityState, 'visible')
+  assert.notEqual(injections.at(-1).background, true)
+  await msg({ type: 'release' })
+  assert.equal((await msg({ type: 'pair' })).background, false)
+  activate(otherTab)
+  assert.deepEqual(await call('inspect'), { error: 'tab_not_ready' })
+  assert.ok(injections.every(entry => entry.id === tab.id))
+  await msg({ type: 'disconnect' })
 })
