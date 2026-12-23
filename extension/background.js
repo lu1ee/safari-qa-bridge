@@ -1,4 +1,42 @@
 let session = null;
+const defaultSite = "http://localhost:3000";
+const maxSites = 20;
+let sites = [];
+let siteEdits = Promise.resolve();
+
+async function currentTab() {
+  try {
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    if (tab?.active && Number.isInteger(tab.id) && Number.isInteger(tab.windowId))
+      return tab;
+  } catch { /* A closed or inaccessible tab must not prevent revoking a different site. */ }
+}
+
+function siteFor(tab) {
+  const origin = siteOrigin(tab?.url);
+  return origin && checkLocation(tab.url, origin) ? origin : null;
+}
+
+// Only extension popup messages reach this function. Never accept a typed hostname
+// or a stale popup referring to an earlier active tab when adding a site.
+async function editSite({ type, origin, tabId }) {
+  if (!origin || siteOrigin(origin) !== origin) return "unsupported_tab";
+  let next;
+  if (type === "allowSite") {
+    const tab = await currentTab();
+    if (tab?.id !== tabId || siteFor(tab) !== origin) return "tab_changed";
+    if (sites.includes(origin)) return;
+    if (sites.length >= maxSites) return "site_limit";
+    next = [...sites, origin];
+  } else {
+    if (!sites.includes(origin)) return;
+    next = sites.filter(site => site !== origin);
+    if (session?.origin === origin) await release(session);
+  }
+  await browser.storage.local.set({ sites: next });
+  sites = next;
+}
+
 let deviceKey;
 let forgetting = false;
 let notice = "";
@@ -35,9 +73,10 @@ async function authenticate(action, credential, s) {
   const { nonce } = await post("challenge", {});
   if (!hex64(nonce)) throw new Error("invalid_server");
   const key = await importKey(credential);
-  const proof = await sign(key, action + ":" + nonce);
+  const scope = s ? ":" + s.approvalId + ":" + s.origin : "";
+  const proof = await sign(key, action + ":" + nonce + scope);
   if (s) current(s);
-  const auth = await post(action, { nonce, proof });
+  const auth = await post(action, s ? { nonce, proof, site: s.origin, approvalId: s.approvalId } : { nonce, proof });
   if (action === "forget") {
     if (auth.ok !== true) throw new Error("invalid_server");
     return;
@@ -47,7 +86,7 @@ async function authenticate(action, credential, s) {
       expiresAt > Date.now() + 900000 || !hex64(auth.proof) ||
       !await crypto.subtle.verify("HMAC", key,
         Uint8Array.from(auth.proof.match(/../g), byte => parseInt(byte, 16)),
-        encoder.encode(`session:${nonce}:${token}:${expiresAt}`)))
+        encoder.encode(`session:${nonce}:${token}:${expiresAt}${scope}`)))
     throw new Error("invalid_server");
   if (s && !deviceKey) {
     s.candidate = await sign(key, "device:" + nonce);
@@ -56,9 +95,9 @@ async function authenticate(action, credential, s) {
   return { token, expiresAt };
 }
 
-// Only the device credential survives a browser restart. Never persist a bearer token.
+// Site preferences and the device credential survive restart. Never persist a bearer token.
 function newSession(tab, capture, background, diagnostics) {
-  return { id: tab.id, windowId: tab.windowId, capture: capture === true,
+  return { id: tab.id, windowId: tab.windowId, origin: tab.origin, approvalId: tab.approvalId, capture: capture === true,
     background: background === true, diagnostics: diagnostics === true, epoch: 0, retry: 1000, busy: false, approved: false };
 }
 
@@ -114,7 +153,7 @@ async function ready(s, action) {
     browser.tabs.get(s.id), browser.windows.getLastFocused()
   ]).catch(() => unsafeTab(s));
   if (!cleanup) current(s);
-  if (tab.id !== s.id || tab.windowId !== s.windowId || !tab.url || !checkLocation(tab.url)) unsafeTab(s);
+  if (!tab || tab.id !== s.id || tab.windowId !== s.windowId || !checkLocation(tab.url, s.origin)) unsafeTab(s);
   if (tab.status !== "complete") {
     if (!s.approved) throw new Error("loading");
     return null;
@@ -129,14 +168,14 @@ async function inject(s, { href, background }, action, selector = "", text = "",
     if (action !== "cleanup") current(s);
     const operation = action === "cleanup" ? "stop" : selector;
     const [frame] = await browser.scripting.executeScript({
-      target: { tabId: s.id }, world: "MAIN", func: runDiagnostics, args: [operation, href]
+      target: { tabId: s.id }, world: "MAIN", func: runDiagnostics, args: [operation, href, s.origin]
     });
     if (action !== "cleanup") current(s);
     return frame?.result;
   }
   current(s);
   const [frame] = await browser.scripting.executeScript({
-    target: { tabId: s.id }, func: runOnPage, args: [action, selector, href, text, ticket, background]
+    target: { tabId: s.id }, func: runOnPage, args: [action, selector, href, text, ticket, background, s.origin]
   }).catch(() => unsafeTab(s));
   current(s);
   if (!frame?.result) unsafeTab(s);
@@ -302,8 +341,8 @@ async function connect(s, credential) {
         current(s);
         deviceKey = s.candidate;
       }
-      const { id, windowId, capture, background, diagnostics } = s;
-      await persist(() => browser.storage.session?.set({ approval: { id, windowId, capture, background, diagnostics } }));
+      const { id, windowId, origin, approvalId, capture, background, diagnostics } = s;
+      await persist(() => browser.storage.session?.set({ approval: { id, windowId, origin, approvalId, capture, background, diagnostics } }));
       current(s);
       s.approved = true;
       browser.alarms.create(alarm, { periodInMinutes: 1 });
@@ -366,15 +405,17 @@ async function poll(s) {
   }
 }
 
-async function pair(code, capture, background, diagnostics) {
+async function pair({ code, capture, background, diagnostics, origin, tabId }) {
   if (session || forgetting) return;
   if (!deviceKey && !hex64(code)) return "invalid_code";
   notice = "";
-  const s = session = newSession({}, capture, background, diagnostics);
+  const s = session = newSession({ origin, approvalId: crypto.randomUUID() }, capture, background, diagnostics);
   try {
-    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
+    const tab = await currentTab();
     current(s);
-    if (!tab?.url || !checkLocation(tab.url)) throw new Error("unsupported_tab");
+    if (!siteFor(tab)) throw new Error("unsupported_tab");
+    if (tab.id !== tabId || siteFor(tab) !== origin) throw new Error("tab_changed");
+    if (!sites.includes(origin)) throw new Error("site_not_allowed");
     s.id = tab.id;
     s.windowId = tab.windowId;
     const key = deviceKey || await sign(await importKey(code), "safari-qa-device-v1");
@@ -387,7 +428,7 @@ async function pair(code, capture, background, diagnostics) {
     if (session !== s) return;
     if (error.message === "denied") return rejectCredential(s);
     await release(s);
-    return ["loading", "not_ready", "unsupported_tab", "invalid_server", "bridge_error"]
+    return ["loading", "not_ready", "unsupported_tab", "tab_changed", "site_not_allowed", "invalid_server", "bridge_error"]
       .includes(error.message) ? error.message : "connection_failed";
   }
 }
@@ -409,11 +450,16 @@ async function forget() {
 }
 
 async function restore() {
+  const { sites: saved } = await browser.storage.local.get("sites");
+  if (saved === undefined) sites = [defaultSite];
+  else if (Array.isArray(saved) && saved.length <= maxSites &&
+      saved.every(site => typeof site === "string" && siteOrigin(site) === site)) sites = [...new Set(saved)];
   const { deviceKey: key } = await browser.storage.local.get("deviceKey");
   if (!hex64(key)) return;
   deviceKey = key;
   const approval = (await browser.storage.session?.get("approval"))?.approval;
-  if (!Number.isInteger(approval?.id) || !Number.isInteger(approval.windowId)) return;
+  if (!Number.isInteger(approval?.id) || !Number.isInteger(approval.windowId) ||
+      !sites.includes(approval.origin) || typeof approval.approvalId !== "string") return;
   session = newSession(approval, approval.capture, approval.background, approval.diagnostics);
   session.approved = true;
   void poll(session);
@@ -432,15 +478,25 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
   if (request.type === "clipStart") error = await startClip(session);
   if (request.type === "clipStop" || request.type === "clipDiscard")
     endClip(session, request.type === "clipDiscard");
-  if (request.type === "pair") error = await pair(request.code, request.capture, request.background, request.diagnostics);
+  if (request.type === "allowSite" || request.type === "removeSite") {
+    siteEdits = siteEdits.then(() => editSite(request)).catch(() => "site_storage");
+    error = await siteEdits;
+  }
+  if (request.type === "pair") {
+    await siteEdits;
+    error = await pair(request);
+  }
   if (request.type === "release") await release(session);
   if (request.type === "disconnect") await forget();
   let decision;
   if (request.type === "approve" || request.type === "reject") decision = await decide(session, request);
+  const tab = await currentTab();
   const p = pendingAction(session);
   const pending = p && !p.checking ? { ticket: p.ticket, action: p.action, label: p.label,
     reason: p.reason, expiresAt: p.expiresAt, tabId: session.id } : undefined;
-  return { pending, decision, clip: clipState(session), connected: !!session?.token && session.expiresAt > Date.now() && Date.now() - session.lastContact < 15000, trusted: !!deviceKey,
+  return { sites: [...sites], currentOrigin: siteFor(tab), currentTabId: tab?.id ?? null,
+    approvedOrigin: session?.approved ? session.origin : null, approvedTabId: session?.approved ? session.id : null,
+    pending, decision, clip: clipState(session), connected: !!session?.token && session.expiresAt > Date.now() && Date.now() - session.lastContact < 15000, trusted: !!deviceKey,
     approved: !!session?.approved, capture: !!session?.capture, background: !!session?.background,
     diagnostics: !!session?.diagnostics, collecting: !!session?.recording?.last,
     expiresAt: session?.expiresAt, error: error || notice };
@@ -462,7 +518,7 @@ browser.tabs.onUpdated.addListener(async (id, change) => {
   if (id !== session?.id) return;
   const s = session;
   if (change.url || change.status) { endClip(s); s.epoch++; }
-  if (change.url && !checkLocation(change.url)) return release(s);
+  if (change.url && !checkLocation(change.url, s.origin)) return release(s);
   if (change.url || change.status === "loading") await stopDiagnostics(s);
   if (change.status === "complete" || change.url) {
     void ready(s, "guard").then(target => target && inject(s, target, "guard")).catch(() => {});

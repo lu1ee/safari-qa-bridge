@@ -1,12 +1,13 @@
 // Serialized into the page's MAIN world. Treat its response as untrusted in the extension.
-function runDiagnostics(operation, expectedHref) {
+function runDiagnostics(operation, expectedHref, approvedOrigin) {
   "use strict";
+  if (approvedOrigin === undefined) approvedOrigin = "http://localhost:3000";
   const unavailable = { error: "diagnostics_unavailable" };
   const inactive = { active: false, events: [] };
   const key = Symbol.for("safari-qa-bridge.diagnostics.v1");
   let cleanup;
   try {
-    if (window !== window.top || location.origin !== "http://localhost:3000" ||
+    if (window !== window.top || location.origin !== approvedOrigin ||
         !["start", "read", "keepalive", "stop", "clear"].includes(operation)) return unavailable;
     const previous = Object.getOwnPropertyDescriptor(window, key);
     if (previous) {
@@ -165,7 +166,7 @@ function runDiagnostics(operation, expectedHref) {
     const fieldInfo = el => attrs(el) + " " + fieldLabel(el);
     const editable = el => el.tagName === "TEXTAREA" ||
       (el.tagName === "INPUT" && ["text", "search"].includes(el.type));
-    if (window !== window.top || location.origin !== "http://localhost:3000") return false;
+    if (window !== window.top || location.origin !== approvedOrigin) return false;
     try {
       const url = new URL(location.href);
       const path = decodeURIComponent(url.pathname + url.search + url.hash);

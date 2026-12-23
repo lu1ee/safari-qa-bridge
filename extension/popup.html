@@ -5,8 +5,20 @@
 <link rel="stylesheet" href="popup.css">
 <script defer src="popup.js"></script>
 <header><h1>Safari QA Bridge</h1><span id="state">확인 중</span></header>
-<p id="site">http://localhost:3000</p>
-<p id="summary">승인한 탭에서 화면과 영상을 확인하고 스크롤, 클릭, 입력을 할 수 있습니다. 결제·삭제·계정 변경 등은 매번 확인합니다. 마우스 올리기와 키 조작은 활성 탭에서만 모의 실행합니다.</p>
+<main tabindex="0" aria-label="사이트와 탭 권한">
+<section id="sites">
+  <div class="row"><strong>현재 사이트</strong><span id="siteState"></span></div>
+  <bdi id="site" dir="ltr">확인 중</bdi>
+  <button id="allowSite" hidden>이 사이트 허용</button>
+  <p id="siteHint"></p>
+  <details>
+    <summary>허용 사이트 관리 <span id="siteCount"></span></summary>
+    <p>목록에서 지우면 해당 사이트의 탭 승인과 녹화가 중단되고 저장 전 영상도 삭제됩니다.</p>
+    <div id="siteList"></div>
+  </details>
+</section>
+<p id="approvedSite" hidden></p>
+<p id="summary">승인한 탭에서만 화면 확인, 스크롤, 클릭, 입력이 가능합니다. 결제·삭제·계정 변경 등은 매번 확인합니다.</p>
 <section id="approval" hidden aria-labelledby="action">
   <div class="row"><h2 id="action"></h2><span id="remaining"></span></div>
   <p id="target"></p>
@@ -41,4 +53,5 @@
 </section>
 <button id="release" hidden>탭 승인 해제</button>
 <button id="stop" hidden>기기 인증 삭제</button>
+</main>
 </html>

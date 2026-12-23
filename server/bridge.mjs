@@ -19,7 +19,15 @@ const heartbeatLimit = 15000
 const sessionLifetime = 15 * 60 * 1000
 const hex = value => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value)
 const sign = (key, message) => createHmac('sha256', key).update(message).digest('hex')
-const page = 'http://localhost:3000'
+function validSite(site) {
+  if (typeof site !== 'string' || site.length > 512) return false
+  try {
+    const url = new URL(site)
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+    return url.origin === site && !url.hostname.includes('*') && !(loopback && url.port === '47831') &&
+      (url.protocol === 'https:' || (loopback && url.protocol === 'http:'))
+  } catch { return false }
+}
 const extension = /^safari-web-extension:\/\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const secret = () => randomBytes(32).toString('hex')
 const text = (value, isError = false) => ({
@@ -135,7 +143,7 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
   }
 
   // Only a live session rotation keeps pending command IDs and delivery state.
-  function transition(event, origin, nonce) {
+  function transition(event, origin, nonce, site, approvalId) {
     const time = now()
     for (const [nonce, challenge] of challenges) {
       if (challenge.until <= time) challenges.delete(nonce)
@@ -161,7 +169,8 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
         device = next
       }
       challenges.clear()
-      session = { token: secret(), expiresAt: time + sessionLifetime, lastPoll: time }
+      if (session && (session.approvalId !== approvalId || session.site !== site)) finish(failure('Tab approval changed'))
+      session = { site, approvalId, token: secret(), expiresAt: time + sessionLifetime, lastPoll: time }
       return
     }
     session = undefined
@@ -202,7 +211,7 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
         args.text.includes('\0'))) return failure('Invalid fill text')
     if (name === 'safari_disconnect') transition('forget')
     if (name === 'safari_status' || name === 'safari_disconnect')
-      return text({ paired: !!session, remembered: !!device, origin: page, expiresAt: session?.expiresAt ?? null })
+      return text({ paired: !!session, remembered: !!device, origin: session?.site ?? null, expiresAt: session?.expiresAt ?? null })
     if (!session) return failure('Pair the Safari extension first')
     if (pending) return failure('Another command is pending')
     const action = name.slice(7)
@@ -264,17 +273,23 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
       challenges.delete(body.nonce)
       const key = device?.key ?? enrollmentKey
       const action = req.url.slice(1)
-      if (!key || !exact(body, 'nonce', 'proof') || !hex(body.proof) ||
-          !timingSafeEqual(Buffer.from(body.proof), Buffer.from(sign(key, action + ':' + body.nonce))))
+      // Older extensions can only approve localhost:3000. New sessions bind both
+      // the exact origin and a fresh per-approval identifier into the proof.
+      const scoped = action === 'connect' && exact(body, 'nonce', 'proof', 'site', 'approvalId')
+      if (scoped && (!validSite(body.site) || typeof body.approvalId !== 'string' ||
+          !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.approvalId))) return send(400)
+      const scope = scoped ? ':' + body.approvalId + ':' + body.site : ''
+      if (!key || (!scoped && !exact(body, 'nonce', 'proof')) || !hex(body.proof) ||
+          !timingSafeEqual(Buffer.from(body.proof), Buffer.from(sign(key, action + ':' + body.nonce + scope))))
         return send(403, { error: 'credential_rejected' })
       if (action === 'forget') {
         if (!device) return send(403)
         transition('forget')
         return send(200, { ok: true })
       }
-      transition('connect', origin, body.nonce)
+      transition('connect', origin, body.nonce, scoped ? body.site : 'http://localhost:3000', body.approvalId)
       const { token, expiresAt } = session
-      const proof = sign(key, ['session', body.nonce, token, expiresAt].join(':'))
+      const proof = sign(key, ['session', body.nonce, token, expiresAt].join(':') + scope)
       return send(200, { token, expiresAt, proof })
     }
     if (!authenticated()) return send(401)

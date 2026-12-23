@@ -46,7 +46,8 @@ async function fixture(t) {
     scripting: { executeScript: async ({ func, args, target, world }) => {
       if (func.name === 'runDiagnostics') {
         assert.equal(world, 'MAIN')
-        assert.equal(args.length, 2)
+        assert.equal(args.length, 3)
+        assert.equal(args[2], new URL(tab.url).origin)
         assert.equal(args[1], tab.url)
       }
       injections.push({ id: target.tabId, action: args[0], background: args[5] })
@@ -90,7 +91,8 @@ async function fixture(t) {
   for (const script of manifest.background.scripts) {
     vm.runInContext(readFileSync(new URL('../extension/' + script, import.meta.url), 'utf8'), context)
   }
-  const msg = request => runtime.onMessage.fire(request, { id: runtime.id, url: runtime.getURL('popup.html') })
+  const msg = request => runtime.onMessage.fire(request.type === 'pair'
+    ? { tabId: tab.id, origin: new URL(tab.url).origin, ...request } : request, { id: runtime.id, url: runtime.getURL('popup.html') })
   async function restart() {
     bridge.close()
     bridge = await startBridge({ home, port: 0 })
@@ -331,4 +333,29 @@ test('a protected screen revokes diagnostics before the next read', async t => {
   assert.ok(!echoed())
   assert.equal((await msg({ type: 'status' })).connected, false)
   assert.equal(dom.globals.window.console.warn, original)
+})
+
+test('a custom HTTPS site is reported only during its approval and scoped across renewal', async t => {
+  const { bridge, browser, dom, tab, code, msg, restart, reconnected } = await fixture(t)
+  const origin = 'https://demo.example:8443'
+  tab.url = origin + '/demo?list=3'
+  dom.globals.location.href = tab.url
+  const status = server => JSON.parse(server.call('safari_status').content[0].text)
+  assert.equal(status(bridge).origin, null)
+  assert.equal((await msg({ type: 'pair', code })).error, 'site_not_allowed')
+  await msg({ type: 'allowSite', origin, tabId: tab.id })
+  assert.equal(status(bridge).origin, null)
+  assert.ok((await msg({ type: 'pair', code, diagnostics: true })).connected)
+  assert.equal(status(bridge).origin, origin)
+  assert.equal((await bridge.call('safari_inspect')).isError, false)
+  assert.equal((await bridge.call('safari_diagnostics', { operation: 'start' })).isError, false)
+  const next = await restart()
+  await reconnected()
+  assert.equal(status(next).origin, origin)
+  tab.url = 'http://localhost:3000/en'
+  dom.globals.location.href = tab.url
+  await browser.tabs.onUpdated.fire(tab.id, { url: tab.url })
+  for (let n = 0; n < 30 && status(next).paired; n++) await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(status(next).origin, null)
+  assert.ok((await next.call('safari_inspect')).isError)
 })

@@ -91,7 +91,7 @@ test('stdio handshake, twelve tools, closed argument schemas and one delivery pe
   const { rpc, input, call, post, pair } = await fixture(t)
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18' })).result
   assert.equal(init.protocolVersion, '2025-06-18')
-  assert.equal(init.serverInfo.version, '0.7.0')
+  assert.equal(init.serverInfo.version, '0.8.0')
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   assert.deepEqual((await rpc('ping')).result, {})
   const { tools } = (await rpc('tools/list')).result
@@ -172,7 +172,7 @@ test('restart remembers a private device but no session or old challenge', async
   a.close()
   const b = await fixture(t, 10000, home)
   assert.ok(!existsSync(join(a.directory, 'pair-code')))
-  assert.deepEqual(await b.status(), { remembered: true, paired: false, origin, expiresAt: null })
+  assert.deepEqual(await b.status(), { remembered: true, paired: false, origin: null, expiresAt: null })
   assert.equal((await b.post('/challenge', {}, other)).status, 403)
   assert.equal((await b.post('/connect', previous)).status, 403)
   assert.equal((await b.post('/poll', {}, { Authorization: 'Bearer ' + token })).status, 401)
@@ -209,7 +209,7 @@ test('session expiry, heartbeat loss and revoke preserve only the device', async
     const { id } = (await post('/poll')).data.command
     if (cause === 'revoke') assert.equal((await post('/revoke')).status, 200)
     else advance(cause === 'expiry' ? 10000 : 15000)
-    assert.deepEqual(await status(), { remembered: true, paired: false, origin, expiresAt: null })
+    assert.deepEqual(await status(), { remembered: true, paired: false, origin: null, expiresAt: null })
     assert.equal((await pending).isError, true)
     assert.equal((await post('/result', { id, result: {} })).status, 401)
     await pair()
@@ -231,7 +231,7 @@ test('forget and MCP disconnect invalidate credentials, nonces, sessions and pen
     else await call('disconnect')
     assert.equal((await pending).isError, true)
     assert.ok(!existsSync(join(directory, 'device.json')))
-    assert.deepEqual(await status(), { remembered: false, paired: false, origin, expiresAt: null })
+    assert.deepEqual(await status(), { remembered: false, paired: false, origin: null, expiresAt: null })
     assert.ok(code() !== raw)
     assert.equal((await post('/poll')).status, 401)
     assert.equal((await post('/connect', stale)).status, 403)
@@ -437,4 +437,30 @@ test('recording never starts via MCP, accepts only bounded MOV samples and write
   assert.equal(statSync(info.path).mode & 0o777, 0o600)
   assert.equal(readFileSync(info.path).toString('ascii', 4, 12), 'ftypqt  ')
   assert.ok(!saved.content[0].text.includes(data))
+})
+
+test('only a signed canonical site is reported and an approval change cancels queued commands', async t => {
+  const { post, pair, status, call } = await fixture(t)
+  const { key } = await pair()
+  const origin = 'https://demo.example:8443'
+  const first = '00000000-1111-4222-9333-444444444444'
+  const second = '00000000-1111-4222-9333-555555555555'
+  async function connect(approvalId, site, signedSite = site) {
+    const { nonce } = (await post('/challenge')).data
+    const proof = createHmac('sha256', key).update(['connect', nonce, approvalId, signedSite].join(':')).digest('hex')
+    return post('/connect', { nonce, proof, approvalId, site })
+  }
+  for (const site of ['http://demo.example', 'file:///tmp', origin + '/path', 'https://user@demo.example',
+    'https://*.example', 'http://127.0.0.1:47831', origin + '?x=1']) {
+    assert.equal((await connect(first, site)).status, 400)
+  }
+  assert.equal((await connect(first, origin, 'https://another.example')).status, 403)
+  assert.equal((await status()).origin, 'http://localhost:3000')
+  assert.equal((await connect(first, origin)).status, 200)
+  assert.equal((await status()).origin, origin)
+  const pending = call('inspect')
+  const next = await connect(second, origin)
+  assert.equal(next.status, 200)
+  assert.equal((await pending).isError, true)
+  assert.equal((await post('/poll', {}, { Authorization: 'Bearer ' + next.data.token })).data.command, null)
 })

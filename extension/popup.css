@@ -1,11 +1,31 @@
 :root { color-scheme: light dark; font: 13px/1.5 -apple-system, sans-serif; }
-body { margin: 18px; width: 288px; word-break: keep-all; }
-header { display: flex; align-items: baseline; justify-content: space-between; }
+body { margin: 0; width: 324px; word-break: keep-all; }
+/* Safari caps the popover height. Scroll inside the popup, not its host window. */
+main {
+  box-sizing: border-box;
+  max-height: 494px;
+  overflow-y: auto;
+  padding: 0 18px 16px;
+  scroll-padding-block: 12px;
+}
+main:focus-visible { outline: 2px solid #095bbc; outline-offset: -2px; }
+header { padding: 14px 18px 0; display: flex; align-items: baseline; justify-content: space-between; }
 h1 { margin: 0; font-size: 17px; }
 #state { font-weight: 600; }
 #state::before { content: "● "; color: #85868a; }
 .connected #state::before { color: #17ac78; }
-#site { border-block: 1px solid #8885; padding: 10px 0; font: 14px ui-monospace, monospace; }
+#sites { border-block: 1px solid #8885; padding: 12px 0; margin: 12px 0; }
+#site, #siteList bdi, #approvedSite { display: block; overflow-wrap: anywhere; font: 13px/1.45 ui-monospace, monospace; }
+#site { margin: 5px 0 8px; }
+#siteHint, details p { margin: 6px 0 8px; font-size: 12px; }
+#siteHint:empty, #approvedSite[hidden] { display: none; }
+#siteState[data-allowed="true"] { color: light-dark(#06734e, #66e5b0); }
+summary { cursor: pointer; font-weight: 600; }
+#siteList bdi { min-width: 0; }
+#siteList .row { border-top: 1px solid #8884; padding: 6px 0; }
+#siteList button { width: auto; flex: none; padding: 5px 9px; background: #8882; color: light-dark(#992832, #ffabab); }
+#approvedSite { border-inline-start: 3px solid #17ac78; padding-left: 8px; }
+#allowSite { margin-bottom: 4px; }
 label { font-weight: 600; }
 input, button { box-sizing: border-box; width: 100%; padding: 9px; border-radius: 7px; font: inherit; }
 input { margin: 5px 0 10px; border: 1px solid #8889; }

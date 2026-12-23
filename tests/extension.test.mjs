@@ -6,6 +6,7 @@ import vm from "node:vm";
 
 const source = file => readFileSync(new URL("../extension/" + file, import.meta.url), "utf8");
 const href = "http://localhost:3000/en";
+const defaultOrigin = new URL(href).origin;
 const page = vm.createContext({ URL });
 vm.runInContext(source("page.js"), page);
 
@@ -110,11 +111,12 @@ function harness(local = {}, memory = {}, flags = {}) {
         const body = JSON.parse(options.body);
         const authKey = local.deviceKey || action === "forget" ? key : initial;
         if (flags.stale) return { ok: false, status: 403, json: async () => ({}) };
-        if (flags.denied || body.nonce !== nonce || body.proof !== hmac(authKey, action + ":" + nonce))
+        const scope = action === "connect" ? ":" + body.approvalId + ":" + body.site : "";
+        if (flags.denied || body.nonce !== nonce || body.proof !== hmac(authKey, action + ":" + nonce + scope))
           return { ok: false, status: 403, json: async () => ({ error: "credential_rejected" }) };
         if (action === "forget") return ok({ ok: true });
         if (flags.pause) await flags.pause();
-        const proof = flags.invalid ? nonce : hmac(authKey, "session:" + nonce + ":" + token + ":" + expiresAt);
+        const proof = flags.invalid ? nonce : hmac(authKey, "session:" + nonce + ":" + token + ":" + expiresAt + scope);
         return ok({ token, expiresAt, proof });
       }
       if (flags.unauthorized) return { ok: false, status: 401 };
@@ -128,7 +130,7 @@ function harness(local = {}, memory = {}, flags = {}) {
   });
   vm.runInContext(JSON.parse(source("manifest.json")).background.scripts.map(source).join("\n"), ctx);
   const send = (type, fields, url = runtime.getURL("popup.html")) =>
-    runtime.onMessage.emit({ type, ...fields }, { id: "qa", url });
+    runtime.onMessage.emit({ type, ...(type === "pair" ? { tabId: tab.id, origin: new URL(tab.url).origin } : {}), ...fields }, { id: "qa", url });
   const pair = (url, capture = false) => send("pair", { code, capture }, url);
   const capture = () => vm.runInContext('execute(session, { action: "screenshot" })', ctx);
   const tick = () => timer.fn();
@@ -193,7 +195,7 @@ test("only a derived credential persists, restored approval renews and restart n
   const first = harness(local, memory);
   await first.pair(undefined, true);
   assert.deepEqual(local, { deviceKey: key });
-  assert.deepEqual(JSON.parse(JSON.stringify(memory)), { approval: { id: 1, windowId: 2, capture: true, background: false, diagnostics: false } });
+  assert.deepEqual(JSON.parse(JSON.stringify(memory)), { approval: { id: 1, windowId: 2, origin: defaultOrigin, approvalId: memory.approval.approvalId, capture: true, background: false, diagnostics: false } });
   const restored = harness(local, memory);
   await restored.settled;
   assert.equal((await restored.send("status")).connected, true);
@@ -309,7 +311,7 @@ async function requestApproval(flags = {}) {
   assert.equal(pending.action, "fill");
   assert.equal(pending.label, "변경");
   assert.deepEqual(Object.keys(pending).sort(), ["action", "expiresAt", "label", "reason", "tabId", "ticket"]);
-  assert.deepEqual(Array.from(client.injections.at(-1)), ["fill", "#target", href, "private text", pending.ticket, false]);
+  assert.deepEqual(Array.from(client.injections.at(-1)), ["fill", "#target", href, "private text", pending.ticket, false, defaultOrigin]);
   return { ...client, ticket: pending.ticket, approvals: () => client.injections.filter(args => args[0] === "approve") };
 }
 
@@ -327,7 +329,7 @@ test("only the popup can consume a ticket once, and reads remain available while
   assert.deepEqual(results.map(r => r.decision).sort(), ["approved", "invalid"]);
   assert.equal((await send("approve", { ticket })).decision, "invalid");
   assert.equal(approvals().length, 1);
-  assert.deepEqual(Array.from(approvals()[0]), ["approve", "", href, "", ticket, false]);
+  assert.deepEqual(Array.from(approvals()[0]), ["approve", "", href, "", ticket, false, defaultOrigin]);
 });
 
 test("reject, expiry, lost access and tab or window changes prevent later execution", async () => {
@@ -467,12 +469,12 @@ test("hover and key only run in the foreground, including with background access
     assert.equal((await c.execute("key", { key: "Escape" })).error, "invalid_key");
     assert.equal(c.injections.length, before);
     assert.ok((await c.execute("hover", { selector: "#menu" })).result.simulated);
-    assert.deepEqual(Array.from(c.injections.at(-1)), ["hover", "#menu", href, "", "", false]);
+    assert.deepEqual(Array.from(c.injections.at(-1)), ["hover", "#menu", href, "", "", false, defaultOrigin]);
     for (const key of ["Tab", "Shift+Tab", "Enter"]) {
       assert.ok((await c.execute("key", { key })).result.simulated);
       const args = Array.from(c.injections.at(-1));
       assert.equal(!!args[4], key === "Enter");
-      assert.deepEqual(args, ["key", key, href, "", args[4], false]);
+      assert.deepEqual(args, ["key", key, href, "", args[4], false, defaultOrigin]);
     }
   }
 });
@@ -543,7 +545,7 @@ test("diagnostics are opt-in per approval and never restart with a restored sess
   assert.equal((await c.execute("diagnostics", { operation: "start", text: "private" })).error, "diagnostics_invalid");
   assert.deepEqual(c.main, []);
   assert.ok((await c.diagnose("start")).result.active);
-  assert.deepEqual(c.main, [["stop", href], ["start", href]]);
+  assert.deepEqual(c.main, [["stop", href, defaultOrigin], ["start", href, defaultOrigin]]);
   assert.ok((await c.send("status")).collecting);
   assert.deepEqual(local, { deviceKey: key });
   const restored = harness(local, memory);
@@ -571,7 +573,7 @@ test("diagnostic start always requires foreground, hidden reads and keepalive re
     c.tab.active = false;
     await c.tabs.onActivated.emit({ windowId: 2, tabId: 3 });
     await c.tick();
-    assert.deepEqual(c.main.at(-1), [background ? "keepalive" : "stop", href]);
+    assert.deepEqual(c.main.at(-1), [background ? "keepalive" : "stop", href, defaultOrigin]);
     const read = await c.diagnose("read");
     if (background) assert.ok(read.result.active);
     else assert.equal(read.error, "foreground_required");
@@ -595,7 +597,7 @@ test("release, disconnection, navigation and network loss discard the diagnostic
     } else await c.send(end);
     assert.equal((await c.send("status")).collecting, false);
     if (end === "external") assert.equal(c.main.length, 2);
-    else assert.deepEqual(c.main.at(-1), ["stop", c.tab.url]);
+    else assert.deepEqual(c.main.at(-1), ["stop", c.tab.url, defaultOrigin]);
   }
 });
 
@@ -626,7 +628,7 @@ test("a tab switch during a diagnostic read discards the response", async () => 
     return { active: operation === "read", events: [] };
   };
   assert.equal((await c.diagnose("read")).error, "tab_changed");
-  assert.deepEqual(c.main.at(-1), ["stop", href]);
+  assert.deepEqual(c.main.at(-1), ["stop", href, defaultOrigin]);
   assert.equal((await c.send("status")).collecting, false);
 });
 
@@ -634,13 +636,13 @@ test("popup requires a fresh diagnostics choice and distinguishes permission fro
   assert.match(source("popup.html"), /<input id="diagnostics" type="checkbox" aria-describedby="diagnostic-info">/);
   const nodes = {};
   const element = selector => nodes[selector] ??= {
-    checked: false, value: "", dataset: {}, addEventListener() {}
+    checked: false, value: "", dataset: {}, addEventListener() {}, replaceChildren() {}, append() {}, setAttribute() {}
   };
   const requests = [];
   let status = {};
   const popup = vm.createContext({
-    browser: { runtime: { sendMessage: async request => { requests.push(request); return status; } } },
-    document: { querySelector: element, querySelectorAll: () => [], body: { classList: { toggle() {} } } },
+    browser: { runtime: { sendMessage: async request => { requests.push(request); return { sites: ["http://localhost:3000"], currentOrigin: "http://localhost:3000", currentTabId: 1, ...status }; } } },
+    document: { createElement: element, querySelector: element, querySelectorAll: () => [], body: { classList: { toggle() {} } } },
     setInterval() {}
   });
   vm.runInContext(source("popup.js"), popup);
@@ -735,4 +737,137 @@ test("recording never takes a frame after a failed connection check or a concurr
     assert.equal(captures, 0);
     assert.equal((await c.send("status")).clip.frames, 0);
   }
+});
+
+test("site choices are exact, explicit, bounded and not granted to ordinary web messages", async () => {
+  const local = {};
+  const c = harness(local);
+  const origin = "https://demo.example:8443";
+  const request = { origin, tabId: 1 };
+  const first = await c.send("status");
+  assert.deepEqual([...first.sites], [defaultOrigin]);
+  assert.equal(first.approvedOrigin, null);
+  assert.equal(first.currentTabId, 1);
+  assert.equal(first.currentOrigin, defaultOrigin);
+  assert.equal((await c.send("allowSite", request)).error, "tab_changed");
+  c.tab.url = origin + "/books?list=1";
+  assert.equal((await c.pair()).error, "site_not_allowed");
+  assert.equal(await c.send("allowSite", request, href), undefined);
+  assert.equal((await c.send("allowSite", { ...request, tabId: 2 })).error, "tab_changed");
+  assert.equal((await c.send("allowSite", { origin: c.tab.url, tabId: 1 })).error, "unsupported_tab");
+  assert.equal((await c.send("allowSite", request)).approved, false);
+  assert.deepEqual([...(await c.send("allowSite", request)).sites], [defaultOrigin, origin]);
+  assert.deepEqual([...local.sites], [defaultOrigin, origin]);
+  assert.equal((await c.send("pair", { code, tabId: 2 })).error, "tab_changed");
+  assert.equal((await c.send("pair", { code, origin: defaultOrigin })).error, "tab_changed");
+  assert.equal((await c.send("pair", { code, origin: undefined })).error, "tab_changed");
+  assert.equal(c.injections.length, 0);
+  assert.equal(c.calls.length, 0);
+  for (const other of ["https://demo.example", "https://sub.demo.example:8443", "https://demo.example.evil:8443"]) {
+    c.tab.url = other;
+    assert.equal((await c.pair()).error, "site_not_allowed");
+  }
+  for (const invalid of ["http://public.example", "https://user@demo.example", "http://localhost:47831",
+    "https://*.example", "https://demo.example/login", "file:///index.html", "blob:https://demo.example/uuid"]) {
+    c.tab.url = invalid;
+    assert.equal((await c.send("status")).currentOrigin, null);
+  }
+  for (const address of ["http://localhost:8081", "http://127.0.0.1:4000", "http://[::1]:4000", "https://demo.example:443"]) {
+    c.tab.url = address;
+    assert.equal((await c.send("status")).currentOrigin, new URL(address).origin);
+  }
+  const full = harness({ sites: Array.from({ length: 20 }, (_, i) => "https://" + i + ".example") });
+  assert.equal((await full.send("allowSite", { origin: defaultOrigin, tabId: 1 })).error, "site_limit");
+});
+
+test("site removal from another tab drops capture and diagnostics, including on restart", async () => {
+  const local = {}, memory = {};
+  const c = harness(local, memory);
+  await c.send("pair", { code, capture: true, diagnostics: true, background: true });
+  await c.settled;
+  await c.diagnose("start");
+  assert.equal((await c.send("clipStart")).clip.frames, 1);
+  c.tabs.query = async () => [{ ...c.tab, id: 2, url: "https://other.example/" }];
+  const active = await c.send("status");
+  assert.equal(active.currentOrigin, "https://other.example");
+  assert.equal(active.approvedOrigin, defaultOrigin);
+  assert.equal(active.approvedTabId, 1);
+  const stale = structuredClone(memory);
+  const removed = await c.send("removeSite", { origin: defaultOrigin });
+  assert.equal(removed.sites.length, 0);
+  assert.equal(removed.approved, false);
+  assert.equal(removed.approvedOrigin, null);
+  assert.equal(removed.collecting, false);
+  assert.equal(removed.clip.frames, 0);
+  assert.equal(removed.trusted, true);
+  assert.deepEqual(c.main.at(-1), ["stop", href, defaultOrigin]);
+  assert.ok(c.calls.some(url => url.endsWith("/revoke")));
+  assert.deepEqual(memory, {});
+  const restart = harness(local, stale);
+  assert.equal((await restart.send("status")).sites.length, 0);
+  assert.equal((await restart.send("pair")).error, "site_not_allowed");
+  assert.equal(restart.injections.length, 0);
+  await restart.send("allowSite", { origin: defaultOrigin, tabId: 1 });
+  assert.equal((await restart.send("status")).approved, false);
+});
+
+test("approved navigation cannot move a session even to another allowed site", async () => {
+  const origin = "https://demo.example";
+  const c = harness({ sites: [defaultOrigin, origin] });
+  c.tab.url = origin + "/a";
+  assert.equal((await c.pair()).approvedOrigin, origin);
+  await c.settled;
+  c.tab.url = origin + "/b";
+  await c.tabs.onUpdated.emit(c.tab.id, { url: c.tab.url });
+  assert.equal((await c.send("status")).approvedOrigin, origin);
+  c.tab.url = href;
+  await c.tabs.onUpdated.emit(c.tab.id, { url: href });
+  assert.equal((await c.send("status")).approved, false);
+  assert.ok(c.injections.every(args => args[6] === origin));
+});
+
+test("failed site writes do not grant the site or preserve its live session", async () => {
+  const c = harness({}, {}, { writing() { throw new Error("storage unavailable"); } });
+  c.tab.url = "https://example.org";
+  assert.equal((await c.send("allowSite", { origin: c.tab.url, tabId: 1 })).error, "site_storage");
+  assert.equal((await c.pair()).error, "site_not_allowed");
+  const flags = {};
+  const live = harness({}, {}, flags);
+  await live.pair();
+  flags.writing = () => { throw new Error("storage unavailable"); };
+  const failed = await live.send("removeSite", { origin: defaultOrigin });
+  assert.equal(failed.error, "site_storage");
+  assert.equal(failed.approved, false);
+});
+
+test("removal while renewal is in flight cannot resurrect a session", async () => {
+  const flags = {}, local = {}, memory = {};
+  const c = harness(local, memory, flags);
+  await c.pair();
+  await c.settled;
+  const arrived = Promise.withResolvers(), resume = Promise.withResolvers();
+  flags.pause = () => { arrived.resolve(); return resume.promise; };
+  const renewal = c.renew();
+  await arrived.promise;
+  await c.send("removeSite", { origin: defaultOrigin });
+  resume.resolve();
+  await renewal;
+  assert.equal((await c.send("status")).approved, false);
+  assert.deepEqual([...local.sites], []);
+  assert.deepEqual(memory, {});
+});
+
+test("concurrent approvals cannot lose a site edit and removing an unrelated site leaves the current tab alone", async () => {
+  const c = harness();
+  await c.pair();
+  await c.settled;
+  const other = "https://other.example";
+  c.tabs.query = async () => [{ ...c.tab, id: 2, url: other }];
+  const add = c.send("allowSite", { origin: other, tabId: 2 });
+  const remove = c.send("removeSite", { origin: other });
+  await Promise.all([add, remove]);
+  const state = await c.send("status");
+  assert.deepEqual([...state.sites], [defaultOrigin]);
+  assert.equal(state.approvedOrigin, defaultOrigin);
+  assert.equal(state.connected, true);
 });

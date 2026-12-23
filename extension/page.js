@@ -1,16 +1,27 @@
 // These functions are serialized by scripting.executeScript. Keep them self-contained.
-function checkLocation(href) {
+function siteOrigin(href) {
+  try {
+    const url = new URL(href);
+    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+    if (url.username || url.password || url.origin.length > 512 || url.hostname.includes("*") ||
+        (loopback && url.port === "47831") ||
+        !(url.protocol === "https:" || (loopback && url.protocol === "http:"))) return null;
+    return url.origin;
+  } catch { return null; }
+}
+
+function checkLocation(href, origin = "http://localhost:3000") {
   try {
     const url = new URL(href);
     const path = decodeURIComponent(url.pathname + url.search + url.hash);
-    return url.origin === "http://localhost:3000" && !url.username && !url.password &&
+    return !!origin && siteOrigin(href) === origin &&
       !/%[0-9a-f]{2}|login|log[-_ ]?in|sign[-_ ]?(in|up|out)|register|\b(?:oauth2?|auth)(?:\b|entication)|password|account|profile|settings|checkout|payment|purchase|billing|wallet|subscribe|order|token|secret|로그인|결제|회원가입/i.test(path);
   } catch {
     return false;
   }
 }
 
-function runOnPage(action, selector, expectedHref, text = "", ticket = "", allowBackground = false) {
+function runOnPage(action, selector, expectedHref, text = "", ticket = "", allowBackground = false, approvedOrigin = "http://localhost:3000") {
   const invalid = { error: "approval_invalid" };
   const foregroundRequired = { error: "foreground_required" };
   const foreground = () => allowBackground === false && document.visibilityState === "visible";
@@ -41,7 +52,7 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
     el.matches(":disabled") || el.readOnly;
 
   function protectedScreen() {
-    if (location.href !== expectedHref || location.origin !== "http://localhost:3000" ||
+    if (location.href !== expectedHref || location.origin !== approvedOrigin ||
         window !== window.top || !safeDestination(location.href)) return true;
     if (document.querySelector('input[type=password],[data-sensitive],[data-private]') ||
         [...document.querySelectorAll('iframe,frame,object,embed,[contenteditable]:not([contenteditable="false"])')].some(visible) ||
@@ -80,7 +91,7 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
     try {
       const url = new URL(raw, document.baseURI || location.href);
       const path = decodeURIComponent(url.pathname + url.search + url.hash);
-      return url.origin === location.origin && !url.username && !url.password &&
+      return ["https:", "http:"].includes(url.protocol) && url.origin === location.origin && !url.username && !url.password &&
         !blocked.test(path) && !/%[0-9a-f]{2}|register|sign[-_ ]?out|\b(?:oauth2?|auth)(?:\b|entication)|checkout|payment|billing|wallet|account|settings|profile|purchase|subscribe|order|결제/i.test(path);
     } catch { return false; }
   }
