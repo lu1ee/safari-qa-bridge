@@ -10,6 +10,7 @@ const message = document.querySelector("#message");
 const approval = document.querySelector("#approval");
 const decision = document.querySelector("#decision");
 const errors = {
+  clip_unavailable: "승인한 탭을 앞으로 가져오고 입력 내용을 비운 뒤 연결 상태를 확인하세요.",
   tab_changed: "탭이나 접근 권한이 바뀌었습니다. 테스트 탭에서 다시 승인하세요.",
   protected_screen: "보호 화면이나 프레임이 열려 있습니다. 일반 페이지에서 승인하세요.",
   device_denied: "기기 인증이 거부되었습니다. 새 코드로 연결하세요.",
@@ -85,6 +86,15 @@ async function update(type, ticket) {
     if (current !== revision) return;
     const { connected, trusted, approved, error } = status;
     showApproval(status.pending, status.decision);
+    const clip = status.clip || {};
+    document.querySelector("#clip").hidden = !connected || !status.capture || !!status.pending;
+    document.querySelector("#clipStart").hidden = clip.active || !!clip.frames;
+    document.querySelector("#clipStop").hidden = !clip.active;
+    document.querySelector("#clipDiscard").hidden = !clip.active && !clip.frames;
+    document.querySelector("#clipState").textContent = error === "clip_unavailable" ? errors[error]
+      : clip.active ? "● 녹화 중 · " + clip.frames + "장"
+      : clip.frames ? "녹화 중지 · " + clip.frames + "장. 시작 후 2분 안에 AI에 로컬 저장을 요청하세요."
+      : "보이는 내용을 무음으로 연속 캡처합니다. AI가 이 Mac에 저장할 수 있습니다. 탭을 바꾸면 중지합니다.";
     form.hidden = approved;
     code.disabled = document.querySelector("#first").hidden = trusted;
     release.hidden = !approved;
@@ -119,6 +129,8 @@ form.addEventListener("submit", event => {
   event.preventDefault();
   update("pair");
 });
+for (const action of ["clipStart", "clipStop", "clipDiscard"])
+  document.querySelector("#" + action).addEventListener("click", () => update(action));
 release.addEventListener("click", () => update("release"));
 stopButton.addEventListener("click", () => update("disconnect"));
 update("status");

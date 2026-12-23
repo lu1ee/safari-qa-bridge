@@ -87,15 +87,15 @@ async function fixture(t, timeout = 10000, home = temporaryHome(t)) {
     advance: ms => { time += ms } }
 }
 
-test('stdio handshake, eleven tools, closed argument schemas and one delivery per command', async t => {
+test('stdio handshake, twelve tools, closed argument schemas and one delivery per command', async t => {
   const { rpc, input, call, post, pair } = await fixture(t)
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18' })).result
   assert.equal(init.protocolVersion, '2025-06-18')
-  assert.equal(init.serverInfo.version, '0.6.0')
+  assert.equal(init.serverInfo.version, '0.7.0')
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   assert.deepEqual((await rpc('ping')).result, {})
   const { tools } = (await rpc('tools/list')).result
-  assert.equal(tools.length, 11)
+  assert.equal(tools.length, 12)
   assert.ok(!tools.some(tool => tool.name.includes('approv')))
   const fill = tools.find(tool => tool.name === 'safari_fill')
   assert.deepEqual(fill.inputSchema.required, ['selector', 'text'])
@@ -407,4 +407,34 @@ test('diagnostics only accepts bounded, classified events and never echoes arbit
   for (const error of ['diagnostics_not_allowed', 'diagnostics_unavailable', 'diagnostics_invalid',
     'tab_changed', 'foreground_required']) await run('start', { error }, { error })
   await run('read', { error: 'private' }, { error: 'Safari rejected or failed the command' })
+})
+
+test('recording never starts via MCP, accepts only bounded MOV samples and writes user-only files', async t => {
+  const { call, pair, post, directory } = await fixture(t)
+  await pair()
+  assert.ok((await call('recording', { operation: 'start' })).isError)
+  assert.ok((await call('recording', { operation: 'save', path: '/other' })).isError)
+  async function relay(operation, result) {
+    const response = call('recording', { operation })
+    const { command } = (await post('/poll')).data
+    assert.deepEqual(command.args, { operation })
+    await post('/result', { id: command.id, result })
+    return response
+  }
+  const data = '/9j/4AAQSkZJRgABAgAAAQABAAD//gAQTGF2YzYxLjE5LjEwMAD/2wBDAAgEBAQEBAUFBQUFBQYGBgYGBgYGBgYGBgYHBwcICAgHBwcGBgcHCAgICAkJCQgICAgJCQoKCgwMCwsODg4RERT/xABKAAEAAAAAAAAAAAAAAAAAAAAAAQEAAAAAAAAAAAAAAAAAAAAAEAEAAAAAAAAAAAAAAAAAAAAAEQEAAAAAAAAAAAAAAAAAAAAA/8AAEQgAEAAQAwEiAAIRAAMRAP/aAAwDAQACEQMRAD8AAA//2Q=='
+  const frames = [{ data, at: 0 }, { data, at: 540 }]
+  assert.ok((await relay('status', { frames })).isError)
+  assert.ok((await relay('status', { active: true, frames: 3, raw: 'x' })).isError)
+  assert.ok(!(await relay('stop', { active: false, frames: 2 })).isError)
+  for (const invalid of [[], new Array(21).fill(frames[0]), [{ at: 0, data: 'bad' }], [...frames].reverse(),
+    [{ at: 10000, data }], [{ at: 5, data, raw: 'x' }], [{ at: 2, data: data + ' ' }]]) {
+    assert.ok((await relay('save', { frames: invalid })).isError)
+  }
+  const saved = await relay('save', { frames })
+  const info = JSON.parse(saved.content[0].text)
+  assert.equal(info.frames, 2)
+  assert.ok(info.path.startsWith(directory + '/clip-') && info.path.endsWith('.mov'))
+  assert.equal(statSync(info.path).mode & 0o777, 0o600)
+  assert.equal(readFileSync(info.path).toString('ascii', 4, 12), 'ftypqt  ')
+  assert.ok(!saved.content[0].text.includes(data))
 })

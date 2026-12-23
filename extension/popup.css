@@ -24,3 +24,4 @@ h2 { margin: 0; font-size: 15px; }
 #reject { background: #8883; color: inherit; }
 #approve { background: light-dark(#984508, #ffc07b); color: light-dark(white, #3a1b01); }
 button:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
+#clip { margin-bottom: 12px; }

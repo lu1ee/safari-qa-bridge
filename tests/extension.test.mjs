@@ -658,3 +658,81 @@ test("popup requires a fresh diagnostics choice and distinguishes permission fro
   await popup.update("pair");
   assert.equal(requests.at(-1).diagnostics, false);
 });
+
+test("recording requires a fresh popup action and never follows background permission", async () => {
+  const c = harness();
+  const record = operation => c.execute("recording", { operation });
+  assert.equal((await c.send("clipStart")).error, "clip_unavailable");
+  await c.pair();
+  await c.settled;
+  assert.equal((await c.send("clipStart")).error, "clip_unavailable");
+  await c.send("release");
+  await c.send("pair", { capture: true, background: true });
+  assert.equal((await record("start")).error, "invalid_action");
+  assert.equal(await c.send("clipStart", {}, href), undefined);
+  assert.equal((await record("status")).result.active, false);
+  c.tab.active = false;
+  assert.equal((await c.send("clipStart")).error, "clip_unavailable");
+  c.tab.active = true;
+  const state = await c.send("clipStart");
+  assert.equal(state.clip.active, true);
+  assert.equal(state.clip.frames, 1);
+  assert.equal((await record("save")).error, "clip_unavailable");
+  await c.tabs.onActivated.emit({ windowId: 2, tabId: 9 });
+  assert.equal((await record("status")).result.active, false);
+  assert.equal((await record("save")).result.frames.length, 1);
+  assert.equal((await record("save")).error, "clip_unavailable");
+});
+
+test("recording discards in-flight frames even when the original tab is immediately restored", async () => {
+  const c = harness();
+  await c.pair(undefined, true);
+  await c.settled;
+  c.tabs.captureVisibleTab = async () => {
+    await c.tabs.onActivated.emit({ windowId: 2, tabId: 8 });
+    await c.tabs.onActivated.emit({ windowId: 2, tabId: 1 });
+    return "data:image/jpeg;base64,/9j/2Q==";
+  };
+  assert.equal((await c.send("clipStart")).error, "clip_unavailable");
+  assert.equal((await c.send("status")).clip.frames, 0);
+});
+
+test("recording stops on navigation, focus loss or a populated field and drops frames on revoke", async () => {
+  for (const interrupt of [
+    c => c.tabs.onUpdated.emit(1, { status: "loading" }),
+    c => c.windows.onFocusChanged.emit(-1),
+    c => c.send("clipStop"),
+    c => c.execute("recording", { operation: "stop" }),
+    (c, flags) => { flags.hasInput = true; return c.tick(); }
+  ]) {
+    const flags = {};
+    const c = harness({}, {}, flags);
+    await c.send("pair", { code, capture: true, background: true });
+    await c.settled;
+    assert.equal((await c.send("clipStart")).clip.active, true);
+    await interrupt(c, flags);
+    const { clip } = await c.send("status");
+    assert.equal(clip.active, false);
+    assert.equal(clip.frames, 1);
+    assert.equal((await c.send("clipDiscard")).clip.frames, 0);
+    flags.hasInput = false;
+    assert.equal((await c.send("clipStart")).clip.active, true);
+    assert.equal((await c.send("release")).clip.frames, 0);
+  }
+});
+
+test("recording never takes a frame after a failed connection check or a concurrent release", async () => {
+  for (const mode of ["offline", "release"]) {
+    const flags = {};
+    const c = harness({}, {}, flags);
+    await c.pair(undefined, true);
+    await c.settled;
+    let captures = 0;
+    c.tabs.captureVisibleTab = async () => { captures++; return "data:image/jpeg;base64,/9j/"; };
+    if (mode === "offline") flags.offline = true;
+    else flags.check = () => c.send("release");
+    assert.equal((await c.send("clipStart")).error, "clip_unavailable");
+    assert.equal(captures, 0);
+    assert.equal((await c.send("status")).clip.frames, 0);
+  }
+});

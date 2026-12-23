@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Safari QA Bridge",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "사용자가 승인한 localhost:3000 탭 한 개를 로컬 QA 도구에 연결합니다.",
   "permissions": [
     "activeTab",
@@ -20,6 +20,7 @@
     "scripts": [
       "page.js",
       "diagnostics.js",
+      "clip.js",
       "background.js"
     ]
   },

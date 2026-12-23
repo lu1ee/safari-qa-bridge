@@ -80,6 +80,7 @@ function persist(operation) {
 
 async function release(s, forget = false) {
   if (s !== session) return;
+  endClip(s, true);
   session = null;
   clearTimeout(s?.timer);
   if (forget) deviceKey = undefined;
@@ -239,7 +240,8 @@ async function diagnostics(s, operation) {
   }
 }
 
-async function execute(s, { action, args }) {
+async function execute(s, { action, args }, clip) {
+  if (action === "recording") return clipCommand(s, args);
   if (action === "diagnostics") {
     if (!["start", "read", "stop", "clear"].includes(args?.operation) || Object.keys(args).length !== 1)
       return { error: "diagnostics_invalid" };
@@ -277,7 +279,8 @@ async function execute(s, { action, args }) {
 
   if (!(await inject(s, target, "captureGuard")).ok) return { error: "capture_not_allowed" };
   if ((await ready(s))?.href !== href || epoch !== s.epoch || focus !== s.focus) return { error: "tab_changed" };
-  const image = await browser.tabs.captureVisibleTab(s.windowId, { format: "jpeg", quality: 75 });
+  if (clip && !canCapture(s, clip)) return { error: "tab_changed" };
+  const image = await browser.tabs.captureVisibleTab(s.windowId, { format: "jpeg", quality: clip ? 45 : 75 });
   if ((await ready(s))?.href !== href || epoch !== s.epoch || focus !== s.focus) return { error: "tab_changed" };
   if (!(await inject(s, target, "captureGuard")).ok) return { error: "capture_not_allowed" };
   if ((await ready(s))?.href !== href || epoch !== s.epoch || focus !== s.focus) return { error: "tab_changed" };
@@ -325,6 +328,7 @@ async function poll(s) {
   let delay = 650;
   try {
     if (!s.token || s.expiresAt - Date.now() <= 30000) {
+      endClip(s, true);
       delete s.pending;
       s.token = undefined;
       if (!await connect(s, deviceKey)) {
@@ -350,6 +354,7 @@ async function poll(s) {
   } catch (error) {
     if (session !== s) return;
     if (error.message === "denied") return await rejectCredential(s);
+    endClip(s, true);
     delete s.pending;
     s.token = undefined;
     await stopDiagnostics(s);
@@ -424,6 +429,9 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
   // Resume via the same polling loop instead of trusting a cached token.
   if (request.type === "status" && session?.approved && session.token &&
       Date.now() - session.lastContact >= 10000) await poll(session);
+  if (request.type === "clipStart") error = await startClip(session);
+  if (request.type === "clipStop" || request.type === "clipDiscard")
+    endClip(session, request.type === "clipDiscard");
   if (request.type === "pair") error = await pair(request.code, request.capture, request.background, request.diagnostics);
   if (request.type === "release") await release(session);
   if (request.type === "disconnect") await forget();
@@ -432,7 +440,7 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
   const p = pendingAction(session);
   const pending = p && !p.checking ? { ticket: p.ticket, action: p.action, label: p.label,
     reason: p.reason, expiresAt: p.expiresAt, tabId: session.id } : undefined;
-  return { pending, decision, connected: !!session?.token && session.expiresAt > Date.now() && Date.now() - session.lastContact < 15000, trusted: !!deviceKey,
+  return { pending, decision, clip: clipState(session), connected: !!session?.token && session.expiresAt > Date.now() && Date.now() - session.lastContact < 15000, trusted: !!deviceKey,
     approved: !!session?.approved, capture: !!session?.capture, background: !!session?.background,
     diagnostics: !!session?.diagnostics, collecting: !!session?.recording?.last,
     expiresAt: session?.expiresAt, error: error || notice };
@@ -453,7 +461,7 @@ browser.tabs.onUpdated.addListener(async (id, change) => {
   await restored;
   if (id !== session?.id) return;
   const s = session;
-  if (change.url || change.status) s.epoch++;
+  if (change.url || change.status) { endClip(s); s.epoch++; }
   if (change.url && !checkLocation(change.url)) return release(s);
   if (change.url || change.status === "loading") await stopDiagnostics(s);
   if (change.status === "complete" || change.url) {
@@ -462,6 +470,7 @@ browser.tabs.onUpdated.addListener(async (id, change) => {
 });
 browser.tabs.onActivated.addListener(({ windowId }) => {
   if (windowId !== session?.windowId) return;
+  endClip(session);
   session.epoch++;
   if (!session.background) return stopDiagnostics(session);
 });
@@ -469,6 +478,7 @@ browser.windows.onFocusChanged.addListener(windowId => {
   // Safari may temporarily report WINDOW_ID_NONE while opening its own popup.
   // A different browser window invalidates the ticket, even if focus returns.
   if (!session) return;
+  endClip(session);
   session.focus = (session.focus || 0) + 1;
   if (windowId !== session.windowId && !session.background) void stopDiagnostics(session);
   if (windowId !== browser.windows.WINDOW_ID_NONE && windowId !== session.windowId) session.epoch++;
