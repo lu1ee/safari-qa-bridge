@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<title>Safari QA Bridge</title>
+<link rel="stylesheet" href="popup.css">
+<script defer src="popup.js"></script>
+<header><h1>Safari QA Bridge</h1><span id="state">확인 중</span></header>
+<p id="site">http://localhost:3000</p>
+<p>승인한 탭에서 화면 구조와 영상 상태를 확인하고 스크롤하거나 일부 버튼을 클릭할 수 있습니다.</p>
+<form hidden autocomplete="off">
+  <div id="first">
+    <label for="code">최초 기기 인증 코드</label>
+    <input id="code" type="password" autocomplete="off" maxlength="64" minlength="64" required spellcheck="false">
+    <p>이 기기에 인증 키를 저장합니다. Safari를 다시 열면 코드 없이 탭을 승인할 수 있습니다.</p>
+  </div>
+  <label><input id="capture" type="checkbox"> 이 탭의 화면 캡처도 허용</label>
+  <button>현재 탭 승인</button>
+</form>
+<p role="status" id="message"></p>
+<button id="release" hidden>탭 승인 해제</button>
+<button id="stop" hidden>기기 인증 삭제</button>
+</html>

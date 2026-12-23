@@ -1,0 +1,36 @@
+{
+  "manifest_version": 3,
+  "name": "Safari QA Bridge",
+  "version": "0.2.0",
+  "description": "사용자가 승인한 localhost:3000 탭 한 개를 로컬 QA 도구에 연결합니다.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "action": {
+    "default_title": "Safari QA Bridge",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "scripts": [
+      "page.js",
+      "background.js"
+    ]
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; connect-src http://127.0.0.1:47831; object-src 'none'; base-uri 'none'; form-action 'none'"
+  },
+  "icons": {
+    "48": "icons/48.png",
+    "96": "icons/96.png",
+    "128": "icons/128.png",
+    "256": "icons/256.png",
+    "512": "icons/512.png",
+    "1024": "icons/1024.png"
+  }
+}

@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; font: 13px/1.5 -apple-system, sans-serif; }
+body { margin: 18px; width: 288px; word-break: keep-all; }
+header { display: flex; align-items: baseline; justify-content: space-between; }
+h1 { margin: 0; font-size: 17px; }
+#state { font-weight: 600; }
+#state::before { content: "● "; color: #85868a; }
+.connected #state::before { color: #17ac78; }
+#site { border-block: 1px solid #8885; padding: 10px 0; font: 14px ui-monospace, monospace; }
+label { font-weight: 600; }
+input, button { box-sizing: border-box; width: 100%; padding: 9px; border-radius: 7px; font: inherit; }
+input { margin: 5px 0 10px; border: 1px solid #8889; }
+button { background: #095bbc; border: 0; color: white; font-weight: 600; }
+button:disabled { opacity: .6; }
+#stop { background: transparent; color: light-dark(#ac3544, #ff929b); margin-top: 6px; }
+#message:empty { display: none; }
+#capture { width: auto; vertical-align: middle; }

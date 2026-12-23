@@ -1,0 +1,257 @@
+import assert from 'node:assert/strict'
+import { createHmac } from 'node:crypto'
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync } from 'node:fs'
+import { request } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { PassThrough } from 'node:stream'
+import test from 'node:test'
+import { startBridge } from './bridge.mjs'
+import { serve } from './index.mjs'
+
+const origin = 'http://localhost:3000'
+const extension = 'safari-web-extension://12345678-1234-1234-1234-123456789abc'
+
+function temporaryHome(t) {
+  const home = mkdtempSync(join(tmpdir(), 'safari-qa-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  return home
+}
+
+async function fixture(t, timeout = 10000, home = temporaryHome(t)) {
+  let time = Date.now()
+  const bridge = await startBridge({ home, port: 0, timeout, now: () => time })
+  const input = new PassThrough()
+  const output = new PassThrough()
+  serve(bridge, input, output)
+  t.after(() => { input.end(); bridge.close() })
+  let serial = 0
+  const callbacks = new Map()
+  output.on('data', line => {
+    const response = JSON.parse(line)
+    assert.ok(callbacks.has(response.id))
+    callbacks.get(response.id)(response)
+    callbacks.delete(response.id)
+  })
+  function rpc(method, params) {
+    return new Promise(resolve => {
+      const id = ++serial
+      callbacks.set(id, resolve)
+      input.write(JSON.stringify({ jsonrpc: '2.0', method, params, id }) + '\n')
+    })
+  }
+  const call = async (name, args) =>
+    (await rpc('tools/call', { name: 'safari_' + name, arguments: args })).result
+  const directory = join(home, '.safari-qa')
+  const file = join(directory, 'pair-code')
+  const code = () => readFileSync(file, 'utf8').trim()
+  let token
+  function post(path, body = {}, headers = {}, method = 'POST') {
+    return new Promise((resolve, reject) => {
+      const req = request(bridge.url + path, {
+        method, headers: { Origin: extension, 'Content-Type': 'application/json',
+          ...(token ? { Authorization: 'Bearer ' + token } : {}), ...headers },
+      }, res => {
+        let bytes = ''
+        res.on('data', data => { bytes += data })
+        res.on('end', () => resolve({ status: res.statusCode, headers: res.headers,
+          data: bytes ? JSON.parse(bytes) : null }))
+      })
+      req.on('error', reject)
+      req.end(typeof body === 'string' ? body : JSON.stringify(body))
+    })
+  }
+  const sign = (key, data) => createHmac('sha256', key).update(data).digest('hex')
+  const derived = () => sign(code(), 'safari-qa-device-v1')
+  let key
+  async function proof(action, credential = key ?? derived()) {
+    const { nonce } = (await post('/challenge')).data
+    assert.ok(/^[a-f0-9]{64}$/.test(nonce))
+    return { nonce, proof: sign(credential, action + ':' + nonce) }
+  }
+  async function pair(credential = key ?? derived()) {
+    const enrolling = existsSync(file)
+    const body = await proof('connect', credential)
+    const res = await post('/connect', body)
+    assert.equal(res.status, 200)
+    assert.equal(res.data.expiresAt, time + 900000)
+    assert.ok(/^[a-f0-9]{64}$/.test(res.data.token))
+    token = res.data.token
+    key = enrolling ? sign(credential, 'device:' + body.nonce) : credential
+    assert.ok(res.data.proof === sign(credential, ['session', body.nonce, token, time + 900000].join(':')))
+    assert.ok(!existsSync(file))
+    return { token, body, key }
+  }
+  const status = async () => JSON.parse((await call('status')).content[0].text)
+  return { post, pair, directory, code, rpc, call, input, proof, status, derived, close: bridge.close,
+    advance: ms => { time += ms } }
+}
+
+test('stdio handshake, seven tools, closed argument schemas and one delivery per command', async t => {
+  const { rpc, input, call, post, pair } = await fixture(t)
+  const init = (await rpc('initialize', { protocolVersion: '2025-06-18' })).result
+  assert.equal(init.protocolVersion, '2025-06-18')
+  assert.equal(init.serverInfo.version, '0.2.0')
+  input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+  assert.deepEqual((await rpc('ping')).result, {})
+  assert.equal((await rpc('tools/list')).result.tools.length, 7)
+  assert.equal((await rpc('unknown')).error.code, -32601)
+  assert.equal((await call('inspect')).isError, true)
+  await pair()
+  for (const [name, args] of [['eval', {}], ['click', {}], ['scroll', { selector: ' ' }],
+    ['inspect', { script: 'x' }], ['click', { selector: 'x', value: 'x' }]]) {
+    assert.equal((await call(name, args)).isError, true)
+  }
+  for (const action of ['click', 'scroll', 'video', 'inspect', 'screenshot']) {
+    const args = ['click', 'scroll'].includes(action) ? { selector: '#test' } : {}
+    const response = call(action, args)
+    assert.equal((await call('video')).isError, true)
+    const { command } = (await post('/poll')).data
+    assert.equal(command.action, action)
+    assert.deepEqual(command.args, args)
+    assert.equal((await post('/poll')).data.command, null)
+    assert.equal((await post('/result', { id: 'wrong', result: {} })).status, 409)
+    const image = action === 'screenshot'
+    const result = image ? { data: '/9j/2Q==', mimeType: 'image/jpeg' } : { ok: true }
+    if (image) assert.equal((await post('/result', { id: command.id, result: {} })).status, 400)
+    assert.equal((await post('/result', { id: command.id, result })).status, 200)
+    assert.deepEqual((await response).content[0], image ? { type: 'image', ...result }
+      : { type: 'text', text: JSON.stringify(result) })
+  }
+})
+
+const other = { Origin: extension.replace('1234', '8888') }
+
+test('reject invalid Host, origin, MIME, size, proof, stale nonce and replay', async t => {
+  const { directory, post, pair, proof, advance } = await fixture(t)
+  assert.equal(statSync(directory).mode & 0o777, 0o700)
+  assert.equal(statSync(join(directory, 'pair-code')).mode & 0o777, 0o600)
+  assert.equal((await post('/pair')).status, 403)
+  assert.equal((await post('/challenge', {}, { Host: 'localhost' })).status, 403)
+  assert.equal((await post('/challenge', {}, { Origin: origin })).status, 403)
+  assert.equal((await post('/challenge', {}, { 'Content-Type': 'text/plain' })).status, 415)
+  assert.equal((await post('/challenge', 'x'.repeat(4200))).status, 413)
+  assert.equal((await post('/challenge', '{')).status, 400)
+  const preflight = await post('/challenge', '', {}, 'OPTIONS')
+  assert.equal(preflight.headers['access-control-allow-origin'], extension)
+  const first = await proof('connect')
+  assert.equal((await post('/connect', first, other)).status, 403)
+  assert.equal((await post('/connect', { ...first, proof: '0'.repeat(64) })).status, 403)
+  assert.equal((await post('/connect', first)).status, 403)
+  const stale = await proof('connect')
+  advance(15000)
+  assert.equal((await post('/connect', stale)).status, 403)
+  const { body } = await pair()
+  assert.equal((await post('/connect', body)).status, 403)
+  assert.equal((await post('/forget', await proof('connect'))).status, 403)
+  assert.equal((await post('/poll', {}, { Authorization: 'Bearer invalid' })).status, 401)
+  assert.equal((await post('/poll', {}, other)).status, 403)
+  assert.equal((await post('/challenge', {}, other)).status, 403)
+  assert.equal((await post('/poll')).status, 200)
+})
+
+test('restart remembers a private device but no session or old challenge', async t => {
+  const home = temporaryHome(t)
+  const a = await fixture(t, 10000, home)
+  const initial = a.derived()
+  const raw = a.code()
+  const { token, key } = await a.pair()
+  assert.notEqual(key, initial)
+  assert.equal((await a.post('/connect', await a.proof('connect', initial))).status, 403)
+  const previous = await a.proof('connect')
+  const path = join(a.directory, 'device.json')
+  assert.equal(statSync(path).mode & 0o777, 0o600)
+  assert.ok(!readFileSync(path, 'utf8').includes(token))
+  assert.ok(!readFileSync(path, 'utf8').includes(raw))
+  a.close()
+  const b = await fixture(t, 10000, home)
+  assert.ok(!existsSync(join(a.directory, 'pair-code')))
+  assert.deepEqual(await b.status(), { remembered: true, paired: false, origin, expiresAt: null })
+  assert.equal((await b.post('/challenge', {}, other)).status, 403)
+  assert.equal((await b.post('/connect', previous)).status, 403)
+  assert.equal((await b.post('/poll', {}, { Authorization: 'Bearer ' + token })).status, 401)
+  await b.pair(key)
+  b.close()
+  chmodSync(path, 0o644)
+  await assert.rejects(startBridge({ home, port: 0 }), /Unsafe device file/)
+})
+
+test('rotation preserves queued and delivered commands without replay', async t => {
+  const { call, post, pair, advance } = await fixture(t)
+  await pair()
+  for (let i = 0; i < 89; i++) { advance(10000); await post('/poll') }
+  const pending = call('click', { selector: '#test' })
+  const { token } = await pair()
+  const { id } = (await post('/poll')).data.command
+  await pair()
+  const result = { id, result: { ok: true } }
+  assert.equal((await post('/result', result, { Authorization: 'Bearer ' + token })).status, 401)
+  assert.equal((await post('/poll')).data.command, null)
+  assert.equal((await post('/result', result)).status, 200)
+  assert.equal((await pending).isError, false)
+  assert.equal((await post('/result', result)).status, 409)
+})
+
+test('session expiry, heartbeat loss and revoke preserve only the device', async t => {
+  const { call, post, pair, status, advance } = await fixture(t)
+  for (const cause of ['expiry', 'heartbeat', 'revoke']) {
+    await pair()
+    if (cause === 'expiry') {
+      for (let i = 0; i < 89; i++) { advance(10000); await post('/poll') }
+    }
+    const pending = call('inspect')
+    const { id } = (await post('/poll')).data.command
+    if (cause === 'revoke') assert.equal((await post('/revoke')).status, 200)
+    else advance(cause === 'expiry' ? 10000 : 15000)
+    assert.deepEqual(await status(), { remembered: true, paired: false, origin, expiresAt: null })
+    assert.equal((await pending).isError, true)
+    assert.equal((await post('/result', { id, result: {} })).status, 401)
+    await pair()
+    assert.equal((await post('/result', { id, result: {} })).status, 409)
+  }
+})
+
+test('forget and MCP disconnect invalidate credentials, nonces, sessions and pending commands', async t => {
+  for (const cause of ['forget', 'disconnect']) {
+    const home = temporaryHome(t)
+    const { call, post, code, pair, proof, status, directory, derived, close } = await fixture(t, 10000, home)
+    const raw = code()
+    const initial = derived()
+    assert.equal((await post('/connect', await proof('connect', raw))).status, 403)
+    const { key: old } = await pair(initial)
+    const stale = await proof('connect')
+    const pending = call('inspect')
+    if (cause === 'forget') assert.equal((await post('/forget', await proof('forget'))).status, 200)
+    else await call('disconnect')
+    assert.equal((await pending).isError, true)
+    assert.ok(!existsSync(join(directory, 'device.json')))
+    assert.deepEqual(await status(), { remembered: false, paired: false, origin, expiresAt: null })
+    assert.ok(code() !== raw)
+    assert.equal((await post('/poll')).status, 401)
+    assert.equal((await post('/connect', stale)).status, 403)
+    assert.equal((await post('/connect', await proof('connect', old))).status, 403)
+    close()
+    const restarted = await fixture(t, 10000, home)
+    assert.equal((await restarted.status()).remembered, false)
+    assert.equal((await restarted.post('/connect', await restarted.proof('connect', old))).status, 403)
+    await restarted.pair()
+  }
+})
+
+test('timeout removes an undelivered command', async t => {
+  const { pair, call, post } = await fixture(t, 40)
+  await pair()
+  assert.equal((await call('video')).isError, true)
+  assert.equal((await post('/poll')).data.command, null)
+})
+
+test('reject symbolic links for the private directory or device', async t => {
+  const home = temporaryHome(t)
+  symlinkSync(home, join(home, '.safari-qa'))
+  await assert.rejects(startBridge({ home, port: 0 }), /Unsafe pairing directory/)
+  const second = temporaryHome(t)
+  const { close, directory } = await fixture(t, 10000, second)
+  close()
+  symlinkSync(second, join(directory, 'device.json'))
+  await assert.rejects(startBridge({ home: second, port: 0 }), /Unsafe device file/)
+})

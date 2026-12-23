@@ -1,0 +1,12 @@
+.DS_Store
+.safari-qa/
+pair-code
+device.json
+.env
+.env.*
+*.log
+.omc/
+.omo/
+node_modules/
+build/
+*.xcuserstate
