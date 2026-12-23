@@ -1,0 +1,4 @@
+interface:
+  display_name: "Safari QA Bridge 설치"
+  short_description: "Safari QA Bridge 정식 릴리스 검증과 설치 폴더 준비"
+  default_prompt: "$safari-qa-install 스킬로 Safari QA Bridge 설치를 준비해 주세요."

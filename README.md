@@ -1,12 +1,36 @@
 # Safari QA Bridge
 
-일반 Safari에서 열어 둔 테스트 사이트을 Codex로 테스트하는 macOS용 확장 프로그램과 MCP 서버입니다. 사용자는 직접 로그인하고 테스트할 탭을 선택합니다. Codex는 그 탭에서만 버튼과 링크 클릭, 일반 텍스트 입력, 스크롤, 영상 재생 확인과 선택적 화면 캡처를 할 수 있습니다.
+일반 Safari에서 열어 둔 테스트 사이트를 Codex나 Claude Code로 테스트하는 macOS용 확장 프로그램과 MCP 서버입니다. 사용자는 직접 로그인하고 테스트할 탭을 선택합니다. AI는 그 탭에서만 버튼과 링크 클릭, 일반 텍스트 입력, 스크롤, 영상 재생 확인과 선택적 화면 캡처를 할 수 있습니다.
 
 **기기 인증 코드는 처음 한 번만 입력합니다.** 같은 탭을 사용하는 동안 연결이 잠시 끊기면 자동으로 복구합니다. Safari를 다시 열거나 테스트할 탭을 바꾸면 코드를 다시 입력하지 않고 탭만 승인합니다. 확장을 제거하거나 저장 데이터가 사라지면 다시 인증해야 합니다.
 
 ## 설치
 
-macOS, Safari 27, Node.js 22 이상, Codex CLI가 필요합니다. 별도 npm 의존성은 없습니다. 처음에는 `http://localhost:3000`만 허용합니다. 다른 테스트 사이트는 팝업에서 직접 추가하세요.
+macOS, Safari 27, Node.js 22 이상과 Codex CLI 또는 Claude Code가 필요합니다. 별도 npm 의존성은 없습니다. 처음에는 `http://localhost:3000`만 허용합니다. 다른 테스트 사이트는 팝업에서 직접 추가하세요.
+
+### 설치 스킬로 준비하기
+
+[설치 스킬](skills/safari-qa-install/SKILL.md)은 정식 릴리스의 확장 ZIP을 체크섬 및 태그 소스와 대조하고 같은 버전의 서버를 준비합니다. Python 3과 저장소를 읽을 수 있도록 로그인된 GitHub CLI가 필요합니다.
+
+저장소 루트에서 아래 명령을 실행하면 됩니다. 기존 스킬은 덮어쓰지 않습니다. 한 도구에서만 쓰려면 해당 도구의 경로만 남겨두세요.
+
+```sh
+for root in "${CODEX_HOME:-$HOME/.codex}/skills" "$HOME/.claude/skills"; do
+  mkdir -p "$root"
+  dest="$root/safari-qa-install"
+  if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+    cp -R skills/safari-qa-install "$dest"
+  fi
+done
+```
+
+새 세션에서 Codex는 `$safari-qa-install`, Claude Code는 `/safari-qa-install`을 사용하세요. 스킬을 설치하지 않고 다음 명령으로 파일만 준비할 수도 있습니다.
+
+```sh
+python3 skills/safari-qa-install/scripts/prepare.py
+```
+
+Finder에서 선택되는 폴더는 `~/Library/Application Support/Safari QA Bridge/current/extension`입니다. 서버는 같은 경로의 `current/server/index.mjs`를 사용합니다. Safari에서 폴더를 직접 추가하고 탭을 승인하세요. 임시 확장의 유효기간은 그대로입니다.
 
 ### 1. 서버 등록
 
@@ -52,7 +76,7 @@ codex mcp get safari-qa
 3. 테스트 탭에서 확장 아이콘을 누르고 **최초 기기 인증 코드**에 ⌘V로 붙여넣습니다. 캡처가 필요한 경우에만 체크하고 **현재 탭 승인**을 누릅니다. 인증 후에는 클립보드에 남은 코드를 지웁니다.
 4. Safari 탭을 앞에 두고 Codex에 `safari_inspect` 실행을 요청합니다. 창 크기와 버튼 목록이 반환되면 연결된 것입니다.
 
-0.8.0으로 업그레이드할 때는 서버와 확장을 모두 업데이트하고 기존 서버를 종료한 뒤 새 Codex 세션을 시작하세요. 임시 확장을 재설치해 기기 인증이 사라졌다면 위 절차에 따라 다시 연결하세요.
+0.8.0으로 업데이트할 때는 먼저 구버전 확장을 비활성화하고 기존 서버를 종료하세요. 새 서버가 0.8.0인지 확인한 다음 확장을 로드하세요. 0.7.0 서버에 새 확장을 먼저 연결하면 기기 인증이 풀릴 수 있습니다. 임시 확장을 재설치해 기기 인증이 사라졌다면 위 절차에 따라 다시 연결하세요.
 
 ### 다른 탭에서 작업하면서 테스트하기
 
