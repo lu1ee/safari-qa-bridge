@@ -91,9 +91,9 @@ async function release(s, forget = false) {
   ]));
 }
 
-function unsafeTab(s) {
+function unsafeTab(s, reason = "tab_changed") {
   if (session === s) {
-    notice = "탭 권한이나 화면이 변경되어 승인을 해제했습니다.";
+    notice = reason;
     void release(s);
   }
   throw new Error("unsafe_tab");
@@ -110,7 +110,10 @@ async function ready(s, action) {
   ]).catch(() => unsafeTab(s));
   current(s);
   if (tab.id !== s.id || tab.windowId !== s.windowId || !tab.url || !checkLocation(tab.url)) unsafeTab(s);
-  if (tab.status !== "complete") return null;
+  if (tab.status !== "complete") {
+    if (!s.approved) throw new Error("loading");
+    return null;
+  }
   const background = !win.focused || win.id !== s.windowId || !tab.active;
   if (background && !(s.approved && s.background && backgroundActions.has(action))) return null;
   return { href: tab.url, background };
@@ -122,7 +125,8 @@ async function inject(s, { href, background }, action, selector = "", text = "",
     target: { tabId: s.id }, func: runOnPage, args: [action, selector, href, text, ticket, background]
   }).catch(() => unsafeTab(s));
   current(s);
-  if (!frame?.result || frame.result.blocked) unsafeTab(s);
+  if (!frame?.result) unsafeTab(s);
+  if (frame.result.blocked) unsafeTab(s, "protected_screen");
   return frame.result;
 }
 
@@ -155,6 +159,7 @@ async function decide(s, request) {
     delete s.pending;
     s.executing = p;
     const outcome = await inject(s, target, "approve", "", "", p.ticket);
+    if (outcome.error === "approval_invalid" || outcome.error === "foreground_required") return "invalid";
     return outcome.result?.ok === true ? "approved" : "failed";
   } catch {
     return "failed";
@@ -165,28 +170,32 @@ async function decide(s, request) {
 }
 
 async function execute(s, { action, args }) {
-  const interactive = action === "click" || action === "fill";
-  if (!interactive && !["scroll", "inspect", "video", "screenshot"].includes(action))
+  const simulated = action === "key" || action === "hover";
+  const changesPage = simulated || ["click", "fill", "scroll"].includes(action);
+  if (!changesPage && !["inspect", "video", "screenshot"].includes(action))
     return { error: "invalid_action" };
-  if ((interactive || action === "scroll") && (pendingAction(s) || s.executing))
-    return { error: "approval_pending" };
+  if (changesPage && (pendingAction(s) || s.executing)) return { error: "approval_pending" };
+  if (action === "key" && !["Tab", "Shift+Tab", "Enter"].includes(args?.key))
+    return { error: "invalid_key" };
   const epoch = s.epoch;
   const focus = s.focus;
   const target = await ready(s, action);
-  if (!target || epoch !== s.epoch || focus !== s.focus) return { error: "tab_not_ready" };
+  if (!target || epoch !== s.epoch || focus !== s.focus)
+    return { error: simulated ? "foreground_required" : "tab_not_ready" };
   const { href, background } = target;
-  if (interactive) {
-    const ticket = background ? "" : crypto.randomUUID();
-    const outcome = await inject(s, target, action, args?.selector, args?.text, ticket);
+  if (action !== "screenshot") {
+    const selector = action === "key" ? args.key : args?.selector;
+    const canRequest = action === "click" || action === "fill" || (action === "key" && selector === "Enter");
+    const ticket = canRequest && !background ? crypto.randomUUID() : "";
+    const outcome = await inject(s, target, action, selector, action === "fill" ? args?.text : "", ticket);
     if (!outcome.approval) return outcome;
-    if (background) return { error: "foreground_required" };
+    if (!ticket) return { error: "foreground_required" };
     if (epoch !== s.epoch || !s.token || s.expiresAt <= Date.now()) return { error: "tab_changed" };
     const expiresAt = Math.min(Date.now() + 45000, s.expiresAt);
     const { label, reason } = outcome.approval;
     s.pending = { ticket, href, epoch, token: s.token, expiresAt, action, label, reason };
     return { result: { approvalRequired: true, expiresAt } };
   }
-  if (action !== "screenshot") return inject(s, target, action, args?.selector);
   if (!s.capture) return { error: "capture_not_allowed" };
 
   if (!(await inject(s, target, "captureGuard")).ok) return { error: "capture_not_allowed" };
@@ -219,7 +228,7 @@ async function connect(s, credential) {
       s.approved = true;
       browser.alarms.create(alarm, { periodInMinutes: 1 });
     }
-    Object.assign(s, auth);
+    Object.assign(s, auth, { lastContact: Date.now() });
     return true;
   } finally {
     if (s.token !== auth.token) revoke(auth.token);
@@ -227,7 +236,7 @@ async function connect(s, credential) {
 }
 
 async function rejectCredential(s) {
-  notice = "기기 인증이 거부되었습니다. 새 코드로 연결하세요.";
+  notice = "device_denied";
   await release(s, true);
 }
 
@@ -249,6 +258,7 @@ async function poll(s) {
     current(s);
     const { command } = await post("poll", {}, s.token);
     current(s);
+    s.lastContact = Date.now();
     if (command) {
       const outcome = await execute(s, command).catch(() => ({ error: "execution_failed" }));
       current(s);
@@ -270,26 +280,27 @@ async function poll(s) {
 
 async function pair(code, capture, background) {
   if (session || forgetting) return;
-  if (!deviceKey && !hex64(code)) return "서버에서 발급한 64자리 코드를 확인하세요.";
+  if (!deviceKey && !hex64(code)) return "invalid_code";
   notice = "";
   const s = session = newSession({}, capture, background);
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     current(s);
-    if (!tab?.url || !checkLocation(tab.url)) throw new Error("unsafe_tab");
+    if (!tab?.url || !checkLocation(tab.url)) throw new Error("unsupported_tab");
     s.id = tab.id;
     s.windowId = tab.windowId;
     const key = deviceKey || await sign(await importKey(code), "safari-qa-device-v1");
     current(s);
     s.candidate = key;
-    if (!await connect(s, key)) throw new Error("unsafe_tab");
+    if (!await connect(s, key)) throw new Error("not_ready");
     delete s.candidate;
     void poll(s);
   } catch (error) {
     if (session !== s) return;
     if (error.message === "denied") return rejectCredential(s);
     await release(s);
-    return "연결 실패. 테스트 탭의 권한과 서버 실행 상태를 확인하세요.";
+    return ["loading", "not_ready", "unsupported_tab", "invalid_server", "bridge_error"]
+      .includes(error.message) ? error.message : "connection_failed";
   }
 }
 
@@ -302,7 +313,7 @@ async function forget() {
     await release(session, true);
     if (key) {
       try { await authenticate("forget", key); }
-      catch { notice = "로컬 인증은 삭제했습니다. 서버에서도 safari_disconnect를 실행하세요."; }
+      catch { notice = "safari_disconnect_required"; }
     }
   } finally {
     forgetting = false;
@@ -326,6 +337,10 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
       sender.tab) return;
   await restored;
   let error;
+  // Safari can suspend the background timer while the server expires its session.
+  // Resume via the same polling loop instead of trusting a cached token.
+  if (request.type === "status" && session?.approved && session.token &&
+      Date.now() - session.lastContact >= 10000) await poll(session);
   if (request.type === "pair") error = await pair(request.code, request.capture, request.background);
   if (request.type === "release") await release(session);
   if (request.type === "disconnect") await forget();
@@ -334,7 +349,7 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
   const p = pendingAction(session);
   const pending = p && !p.checking ? { ticket: p.ticket, action: p.action, label: p.label,
     reason: p.reason, expiresAt: p.expiresAt, tabId: session.id } : undefined;
-  return { pending, decision, connected: !!session?.token && session.expiresAt > Date.now(), trusted: !!deviceKey,
+  return { pending, decision, connected: !!session?.token && session.expiresAt > Date.now() && Date.now() - session.lastContact < 15000, trusted: !!deviceKey,
     approved: !!session?.approved, capture: !!session?.capture, background: !!session?.background,
     expiresAt: session?.expiresAt, error: error || notice };
 });

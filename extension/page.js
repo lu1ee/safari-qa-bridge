@@ -16,7 +16,7 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
   const foreground = () => allowBackground === false && document.visibilityState === "visible";
   const approving = action === "approve";
   const pending = globalThis.__qaPending;
-  if (approving || action === "click" || action === "fill" || action === "cancel") {
+  if (approving || ["click", "fill", "key", "hover", "cancel"].includes(action)) {
     delete globalThis.__qaPending;
     if (pending) clearTimeout(pending.timer);
   }
@@ -56,9 +56,9 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
 
   if (protectedScreen()) return approving ? invalid : { blocked: true };
   if (!foreground() && (allowBackground !== true || !["visible", "hidden"].includes(document.visibilityState) ||
-      approving || action === "captureGuard")) return foregroundRequired;
+      approving || ["captureGuard", "hover", "key"].includes(action))) return foregroundRequired;
   if (approving && (!pending || pending.ticket !== ticket || pending.href !== expectedHref ||
-      pending.expires <= Date.now() || pending.action !== "click")) return invalid;
+      pending.expires <= Date.now() || !["click", "key"].includes(pending.action))) return invalid;
   if (action === "guard") return { ok: true };
   if (action === "captureGuard") {
     return list(true).some(el => el.value) ? { error: "capture_not_allowed" } : { ok: true };
@@ -129,7 +129,7 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
       pageHeight: document.documentElement.scrollHeight,
       videos: document.querySelectorAll("video").length, controls: describe(false), fields: describe(true) } };
   }
-  if (!["click", "fill", "scroll", "approve"].includes(action)) return { error: "invalid_action" };
+  if (!["click", "fill", "scroll", "approve", "hover", "key"].includes(action)) return { error: "invalid_action" };
 
   function resolve(value) {
     if (typeof value !== "string" || !value.trim() || value.length > 512) return { error: "unsafe_selector" };
@@ -149,23 +149,96 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
     return matches.length === 1 ? { el: matches[0] } : { error: "expected_one_match" };
   }
 
-  const { el, error } = approving ? pending : resolve(selector);
+  const simulated = mode => ({ result: { ok: true, simulated: true, mode } });
+  function hitTarget(node, hovering = false) {
+    const rect = node.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!hit || !node.contains(hit)) return false;
+    if (hit === node) return true;
+    const owner = hit.closest(controls + ",input,textarea,select");
+    return owner === node || (hovering && (!owner || owner.contains(node)));
+  }
+
+  function moveFocus(reverse) {
+    const candidates = [...document.querySelectorAll(controls + "," + fields)]
+      .filter(node => node instanceof HTMLElement && node.tabIndex >= 0 && visible(node) &&
+        !policy(node, editable(node)).denied && hitTarget(node))
+      .sort((a, b) => (a.tabIndex || Infinity) - (b.tabIndex || Infinity));
+    if (!candidates.length) return { error: "no_focus_target" };
+    if (reverse) candidates.reverse();
+    const index = candidates.indexOf(document.activeElement);
+    const next = candidates[(index + 1) % candidates.length];
+    next.focus({ preventScroll: true });
+    if (!foreground()) return foregroundRequired;
+    if (protectedScreen()) return { blocked: true };
+    if (document.activeElement !== next || !visible(next) || next.tabIndex < 0 ||
+        policy(next, editable(next)).denied || !hitTarget(next)) return { error: "unsafe_key" };
+    return simulated("focus");
+  }
+
+  function hover(next) {
+    const previous = globalThis.__qaHover instanceof HTMLElement ? globalThis.__qaHover : null;
+    const unsafe = { error: "unsafe_hover" };
+    function allowed(node) {
+      if (!visible(node) || unavailable(node) || !hitTarget(node, true)) return false;
+      const interactive = controls + ",input,textarea,select";
+      const owner = node.matches(interactive) ? node : node.closest(interactive);
+      return owner ? !policy(owner, editable(owner)).denied : !blocked.test(attrs(node));
+    }
+    if (next && !allowed(next)) return unsafe;
+    if (previous === next) return simulated("pointer-events");
+    delete globalThis.__qaHover;
+    function dispatch(node, relatedTarget, types) {
+      for (const type of types) {
+        if (!foreground()) return foregroundRequired;
+        if (protectedScreen()) return { blocked: true };
+        if (!allowed(node)) return unsafe;
+        const rect = node.getBoundingClientRect();
+        const EventType = type.startsWith("pointer") ? PointerEvent : MouseEvent;
+        const bubbles = type.endsWith("over") || type.endsWith("out");
+        node.dispatchEvent(new EventType(type, {
+          bubbles, cancelable: bubbles, composed: bubbles, relatedTarget,
+          clientX: rect.left + rect.width / 2, clientY: rect.top + rect.height / 2,
+          view: window, pointerType: "mouse", pointerId: 1, isPrimary: true
+        }));
+      }
+    }
+    if (previous?.isConnected && allowed(previous)) {
+      const error = dispatch(previous, next, ["pointerout", "pointerleave", "mouseout", "mouseleave"]);
+      if (error) return error;
+    }
+    if (next) {
+      const error = dispatch(next, previous || null, ["pointerover", "pointerenter", "mouseover", "mouseenter"]);
+      if (error) return error;
+    }
+    if (!foreground()) return foregroundRequired;
+    if (protectedScreen()) return { blocked: true };
+    if (next && next.isConnected) globalThis.__qaHover = next;
+    return simulated("pointer-events");
+  }
+
+  if (action === "hover" && selector === "none") return hover(null);
+  if (action === "key") {
+    if (selector === "Tab" || selector === "Shift+Tab") return moveFocus(selector === "Shift+Tab");
+    if (selector !== "Enter") return { error: "invalid_key" };
+  }
+  const enter = action === "key" || (approving && pending.action === "key");
+  const target = approving ? pending : enter ? { el: document.activeElement } : resolve(selector);
+  const { el, error } = target;
   if (error) return { error };
+  if (enter && (!(el instanceof HTMLElement) || document.activeElement !== el ||
+      !el.matches(controls) || editable(el))) return approving ? invalid : { error: "unsafe_key" };
   if (!(el instanceof HTMLElement) || !visible(el)) return approving ? invalid : { error: "hidden" };
+  if (action === "hover") return hover(el);
   if (action === "scroll") {
     el.scrollIntoView({ block: "center", behavior: "instant" });
     return { result: { ok: true } };
   }
 
-  function hitTarget() {
-    const rect = el.getBoundingClientRect();
-    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-    return hit && el.contains(hit) && (hit === el || hit.closest(controls + ",input,textarea,select") === el);
-  }
   const fill = action === "fill";
   const { denied, reason } = policy(el, fill);
   if (reason && !foreground()) return foregroundRequired;
-  if (denied || !hitTarget()) return approving ? invalid : { error: fill ? "unsafe_fill" : "unsafe_click" };
+  if (denied || !hitTarget(el)) return approving ? invalid : { error: fill ? "unsafe_fill" : enter ? "unsafe_key" : "unsafe_click" };
   if (fill) {
     if (typeof text !== "string") return { error: "unsafe_fill" };
     const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -176,7 +249,7 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
   }
   if (!reason && !approving) {
     el.click();
-    return { result: { ok: true } };
+    return enter ? simulated("click") : { result: { ok: true } };
   }
   if (!reason || !ticket) return approving ? invalid : { error: "approval_required" };
   return confirmClick();
@@ -194,13 +267,14 @@ function runOnPage(action, selector, expectedHref, text = "", ticket = "", allow
     const fingerprint = new Uint8Array(digest).join(".");
     if (!foreground()) return foregroundRequired;
     const current = policy(el, false);
-    if (protectedScreen() || !visible(el) || !hitTarget() || current.denied || current.reason !== reason ||
+    if ((enter && document.activeElement !== el) || protectedScreen() || !visible(el) || !hitTarget(el) ||
+        current.denied || current.reason !== reason ||
         state !== snapshot() || parent !== el.parentElement || form !== (el.form || el.closest("form"))) return invalid;
     if (approving) {
       if (pending.fingerprint !== fingerprint || pending.parent !== parent || pending.form !== form ||
           pending.context !== context || pending.expires <= Date.now()) return invalid;
       el.click();
-      return { result: { ok: true } };
+      return enter ? simulated("click") : { result: { ok: true } };
     }
     return remember({ action, ticket, el, form, parent, context, fingerprint, href: expectedHref,
       expires: Date.now() + 45000 });

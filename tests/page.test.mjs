@@ -224,3 +224,136 @@ test("a generic verb in a title does not classify unrelated navigation as a muta
   assert.equal(background("click", "button").error, "foreground_required");
   assert.equal(button.clicks, 1);
 });
+
+test("hover sends synthetic pointer and mouse transitions without clicking or focusing", () => {
+  const { run, button, input, ctx } = setup();
+  const enter = ["pointerover", "pointerenter", "mouseover", "mouseenter"];
+  const leave = ["pointerout", "pointerleave", "mouseout", "mouseleave"];
+  const result = run("hover", "label:Next").result;
+  assert.equal(result.ok, true);
+  assert.equal(result.simulated, true);
+  assert.equal(result.mode, "pointer-events");
+  assert.deepEqual(button.events, enter);
+  assert.equal(run("hover", "field:1").result.ok, true);
+  assert.deepEqual(button.events, [...enter, ...leave]);
+  assert.deepEqual(input.events, enter);
+  assert.equal(run("hover", "none").result.mode, "pointer-events");
+  assert.deepEqual(input.events, [...enter, ...leave]);
+  assert.equal(ctx.document.activeElement, undefined);
+  assert.equal(button.clicks, 0);
+});
+
+test("hover refuses an overlay, disabled control, and unsafe navigation", () => {
+  const { run, button, input, focus } = setup();
+  focus(input);
+  assert.equal(run("hover", "button").error, "unsafe_hover");
+  focus(button);
+  button.disabled = true;
+  assert.equal(run("hover", "button").error, "unsafe_hover");
+  button.disabled = false;
+  button.tagName = "A";
+  button.attrs.href = "https://example.com";
+  button.closest = css => css === "a" ? button : null;
+  assert.equal(run("hover", "a").error, "unsafe_hover");
+  assert.deepEqual(button.events, []);
+});
+
+test("an event handler cannot continue hover delivery on a hidden or protected page", () => {
+  for (const change of ["hidden", "protected"]) {
+    const { run, ctx, button } = setup();
+    button.dispatchEvent = event => {
+      button.events.push(event.type);
+      if (change === "hidden") ctx.document.visibilityState = "hidden";
+      else ctx.document.title = "Login";
+    };
+    const result = run("hover", "item:1");
+    if (change === "hidden") assert.equal(result.error, "foreground_required");
+    else assert.equal(result.blocked, true);
+    assert.deepEqual(button.events, ["pointerover"]);
+  }
+});
+
+test("focus follows positive tabindex then document order, backwards and forwards", () => {
+  const { run, ctx, nodes, input, button } = setup();
+  const extra = (props = {}) => Object.assign(new ctx.HTMLElement("BUTTON", "Details"), props);
+  const first = extra({ tabIndex: 1 });
+  const second = extra({ tabIndex: 2 });
+  nodes.push(extra({ disabled: true }), extra({ hidden: true }), extra({ tabIndex: -1 }),
+    extra({ innerText: "Login" }), second, first);
+  for (const expected of [first, second, button, input, first]) {
+    const result = run("key", "Tab").result;
+    assert.equal(result.simulated, true);
+    assert.equal(result.mode, "focus");
+    assert.equal(ctx.document.activeElement, expected);
+  }
+  for (const expected of [input, button, second, first]) {
+    assert.equal(run("key", "Shift+Tab").result.ok, true);
+    assert.equal(ctx.document.activeElement, expected);
+  }
+  nodes.forEach(el => el.disabled = true);
+  assert.equal(run("key", "Tab").error, "no_focus_target");
+});
+
+test("Enter activates only a focused control and never submits from a text field", () => {
+  const { run, button, input, ctx } = setup();
+  assert.equal(run("key", "Escape").error, "invalid_key");
+  assert.equal(run("key", "Enter").error, "unsafe_key");
+  input.form = new ctx.HTMLElement("FORM");
+  input.focus();
+  assert.equal(run("key", "Enter").error, "unsafe_key");
+  assert.deepEqual(input.events, []);
+  button.focus();
+  const result = run("key", "Enter").result;
+  assert.equal(result.mode, "click");
+  assert.equal(result.simulated, true);
+  assert.equal(button.clicks, 1);
+  assert.deepEqual(button.events, []);
+});
+
+test("risky Enter requires the same focused control and unmodified form at approval", async () => {
+  const { run, ctx, button, input } = setup();
+  button.innerText = "Delete";
+  button.form = new ctx.HTMLElement("FORM");
+  button.form.elements = [input, button];
+  button.focus();
+  assert.ok((await run("key", "Enter")).approval);
+  input.focus();
+  assert.equal((await run("approve")).error, "approval_invalid");
+  button.focus();
+  assert.ok((await run("key", "Enter")).approval);
+  input.value = "changed";
+  assert.equal((await run("approve")).error, "approval_invalid");
+  assert.equal(button.clicks, 0);
+  assert.ok((await run("key", "Enter")).approval);
+  const result = (await run("approve")).result;
+  assert.equal(result.mode, "click");
+  assert.equal(result.simulated, true);
+  assert.equal(button.clicks, 1);
+  assert.equal((await run("approve")).error, "approval_invalid");
+});
+
+test("key and hover require the foreground, including when the window is unfocused", () => {
+  const { run, background, ctx, button } = setup();
+  for (const [action, arg] of [["key", "Tab"], ["key", "Enter"], ["hover", "item:1"], ["hover", "none"]]) {
+    ctx.document.visibilityState = "visible";
+    assert.equal(background(action, arg).error, "foreground_required");
+    ctx.document.visibilityState = "hidden";
+    assert.equal(background(action, arg).error, "foreground_required");
+    assert.equal(run(action, arg).error, "foreground_required");
+  }
+  assert.equal(ctx.document.activeElement, undefined);
+  assert.deepEqual(button.events, []);
+  assert.equal(button.clicks, 0);
+});
+
+test("hover allows a card's text child but refuses unrelated nested controls", () => {
+  const { run, ctx, nodes, focus } = setup();
+  const card = new ctx.HTMLElement("ARTICLE");
+  const child = new ctx.HTMLElement("SPAN");
+  card.contains = node => node === child;
+  nodes.push(card);
+  focus(child);
+  assert.equal(run("hover", "article").result.mode, "pointer-events");
+  child.closest = () => child;
+  assert.equal(run("hover", "article").error, "unsafe_hover");
+});

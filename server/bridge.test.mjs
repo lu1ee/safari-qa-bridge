@@ -87,15 +87,15 @@ async function fixture(t, timeout = 10000, home = temporaryHome(t)) {
     advance: ms => { time += ms } }
 }
 
-test('stdio handshake, eight tools, closed argument schemas and one delivery per command', async t => {
+test('stdio handshake, ten tools, closed argument schemas and one delivery per command', async t => {
   const { rpc, input, call, post, pair } = await fixture(t)
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18' })).result
   assert.equal(init.protocolVersion, '2025-06-18')
-  assert.equal(init.serverInfo.version, '0.4.0')
+  assert.equal(init.serverInfo.version, '0.5.0')
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   assert.deepEqual((await rpc('ping')).result, {})
   const { tools } = (await rpc('tools/list')).result
-  assert.equal(tools.length, 8)
+  assert.equal(tools.length, 10)
   assert.ok(!tools.some(tool => tool.name.includes('approv')))
   const fill = tools.find(tool => tool.name === 'safari_fill')
   assert.deepEqual(fill.inputSchema.required, ['selector', 'text'])
@@ -318,4 +318,44 @@ test('approval preflight checks a live bearer without taking work or refreshing 
   assert.equal((await post('/check', {}, { Authorization: 'Bearer ' + token })).status, 401)
   await call('disconnect')
   assert.equal((await post('/check')).status, 401)
+})
+
+test('hover and key accept only their closed schemas and report simulated actions', async t => {
+  const { call, rpc, post, pair } = await fixture(t)
+  await pair()
+  const { tools } = (await rpc('tools/list')).result
+  const schema = name => tools.find(tool => tool.name === 'safari_' + name).inputSchema
+  assert.deepEqual(schema('key').properties.key.enum, ['Tab', 'Shift+Tab', 'Enter'])
+  assert.deepEqual(schema('key').required, ['key'])
+  assert.deepEqual(schema('hover').required, ['selector'])
+  for (const [action, args] of [
+    ['key', { key: 'Escape' }], ['key', { key: 'a' }], ['key', { key: ['Tab'] }],
+    ['key', { key: 'Enter', approved: true }], ['key', { selector: 'Tab' }],
+    ['hover', { selector: ' ' }], ['hover', { selector: 'none', background: true }],
+  ]) assert.ok((await call(action, args)).isError)
+  assert.equal((await post('/poll')).data.command, null)
+
+  async function run(action, args, outcome) {
+    const response = call(action, args)
+    const { command } = (await post('/poll')).data
+    assert.equal(command.action, action)
+    assert.deepEqual(command.args, args)
+    assert.equal((await post('/result', { id: command.id, ...outcome })).status, 200)
+    return JSON.parse((await response).content[0].text)
+  }
+  for (const [action, args, mode] of [
+    ['key', { key: 'Tab' }, 'focus'], ['key', { key: 'Shift+Tab' }, 'focus'],
+    ['key', { key: 'Enter' }, 'click'], ['hover', { selector: 'none' }, 'pointer-events'],
+  ]) {
+    const result = { ok: true, simulated: true, mode }
+    assert.deepEqual(await run(action, args, { result }), result)
+  }
+  const approval = { approvalRequired: true, expiresAt: Date.now() + 30000 }
+  assert.deepEqual(await run('key', { key: 'Enter' }, { result: approval }), approval)
+  for (const result of [approval, { ok: true }, { ok: true, simulated: true, mode: 'click' }])
+    assert.deepEqual(await run('key', { key: 'Tab' }, { result }), { error: 'execution_failed' })
+  for (const error of ['invalid_key', 'unsafe_key', 'no_focus_target'])
+    assert.deepEqual(await run('key', { key: 'Enter' }, { error }), { error })
+  assert.deepEqual(await run('hover', { selector: 'item:1' }, { error: 'unsafe_hover' }),
+    { error: 'unsafe_hover' })
 })

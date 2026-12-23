@@ -22,7 +22,7 @@ export function serve(bridge, input = process.stdin, output = process.stdout) {
           result = {
             protocolVersion: protocols.includes(params?.protocolVersion) ? params.protocolVersion : protocols[0],
             capabilities: { tools: {} },
-            serverInfo: { name: 'safari-qa-bridge', version: '0.4.0' },
+            serverInfo: { name: 'safari-qa-bridge', version: '0.5.0' },
           }
           break
         case 'ping': result = {}; break

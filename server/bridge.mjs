@@ -9,6 +9,7 @@ const errorCodes = new Set([
   'tab_not_ready', 'tab_changed', 'blocked_screen', 'unsafe_click', 'capture_not_allowed',
   'unsafe_selector', 'invalid_selector', 'missing_item', 'invalid_action', 'hidden', 'expected_one_match',
   'execution_failed', 'unsupported_capture', 'approval_pending', 'approval_invalid',
+  'unsafe_hover', 'unsafe_key', 'invalid_key', 'no_focus_target',
   'unsafe_fill', 'unsafe_link', 'foreground_required', 'approval_required',
 ])
 const sessionRoutes = new Set(['/poll', '/result', '/revoke', '/check'])
@@ -27,6 +28,7 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const exact = (obj, ...keys) => record(obj) && Object.keys(obj).length === keys.length &&
   keys.every(key => Object.hasOwn(obj, key))
 
+const keys = ['Tab', 'Shift+Tab', 'Enter']
 const approvalNotice = ' Sensitive actions require the approved tab in the foreground. If approvalRequired or approval_pending is returned, the action has not run. Ask the user to review the Safari QA Bridge popup. Do not resend the action.'
 const actions = {
   status: 'Check active session, remembered device and expiry without accessing Safari.',
@@ -35,12 +37,15 @@ const actions = {
   click: 'Click one visible control in the approved tab via item:1, label:Next or a unique safe CSS selector.' + approvalNotice,
   fill: 'Set or clear an editable field in the approved tab via field:1, label:Search or a unique safe CSS selector. Use only non-secret test data.' + approvalNotice,
   scroll: 'Scroll the approved tab via a unique safe CSS selector, item:4 or field:1 (1-based).',
+  hover: 'Simulate pointer events on a control in the approved foreground tab. Use selector "none" to leave. Native pointer movement, trusted events and CSS :hover are not guaranteed.',
+  key: 'Simulate Tab or Shift+Tab focus movement or Enter activation of the focused control in the approved foreground tab. No native or trusted keystrokes. Sensitive Enter follows click approval.' + approvalNotice,
   video: 'Read video playback state in the approved tab.',
   screenshot: 'Capture the approved tab as JPEG. Requires capture permission and the approved tab in the foreground.',
 }
 export const tools = Object.entries(actions).map(([action, description]) => {
   const properties = {}
-  if (['click', 'scroll', 'fill'].includes(action))
+  if (action === 'key') properties.key = { type: 'string', enum: keys }
+  if (['click', 'scroll', 'fill', 'hover'].includes(action))
     properties.selector = { type: 'string', minLength: 1, maxLength: 512 }
   if (action === 'fill')
     properties.text = { type: 'string', maxLength: 2000, pattern: '^[^\\u0000]*$' }
@@ -167,7 +172,8 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
     transition('check')
     const tool = tools.find(item => item.name === name)
     if (!tool || !exact(args, ...tool.inputSchema.required)) return failure('Invalid tool or arguments')
-    if (tool.inputSchema.required.length && (typeof args.selector !== 'string' ||
+    if (name === 'safari_key' && !keys.includes(args.key)) return failure('invalid_key')
+    if (tool.inputSchema.properties.selector && (typeof args.selector !== 'string' ||
         !args.selector.trim() || args.selector.length > 512)) return failure('Invalid selector')
     if (name === 'safari_fill' && (typeof args.text !== 'string' || args.text.length > 2000 ||
         args.text.includes('\0'))) return failure('Invalid fill text')
@@ -176,9 +182,12 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
       return text({ paired: !!session, remembered: !!device, origin: page, expiresAt: session?.expiresAt ?? null })
     if (!session) return failure('Pair the Safari extension first')
     if (pending) return failure('Another command is pending')
+    const action = name.slice(7)
+    const mode = action === 'hover' ? 'pointer-events'
+      : action === 'key' ? (args.key === 'Enter' ? 'click' : 'focus') : null
     return new Promise(resolve => {
       pending = {
-        command: { id: randomUUID(), action: name.slice(7), args }, resolve,
+        command: { id: randomUUID(), action, args }, resolve, mode,
         timer: setTimeout(() => finish(failure('Command timed out')), timeout),
         deadline: now() + timeout, delivered: false,
       }
@@ -259,7 +268,7 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
       pending.delivered = true
       const { command } = pending
       send(200, { command })
-      // Only the ID and action are needed once the command has been serialized.
+      // Drop arguments after delivery, including any input text.
       delete command.args
       return
     }
@@ -268,10 +277,15 @@ export async function startBridge({ home = homedir(), port = 47831, timeout = 10
     const { result } = body
     if ('error' in body) {
       finish(failure(errorCodes.has(body.error) ? body.error : 'Safari rejected or failed the command'))
-    } else if (['fill', 'click'].includes(pending.command.action)) {
+    } else if (pending.mode || ['fill', 'click'].includes(pending.command.action)) {
       // Never forward input text, page labels or arbitrary fields from action responses.
-      if (exact(result, 'ok') && result.ok === true) finish(text({ ok: true }))
-      else if (exact(result, 'approvalRequired', 'expiresAt') && result.approvalRequired === true &&
+      const { mode } = pending
+      if (!mode && exact(result, 'ok') && result.ok === true) finish(text({ ok: true }))
+      else if (mode && exact(result, 'ok', 'simulated', 'mode') && result.ok === true &&
+          result.simulated === true && result.mode === mode)
+        finish(text({ ok: true, simulated: true, mode }))
+      else if ((!mode || mode === 'click') && exact(result, 'approvalRequired', 'expiresAt') &&
+          result.approvalRequired === true &&
           Number.isSafeInteger(result.expiresAt) && result.expiresAt > 0)
         finish(text({ approvalRequired: true, expiresAt: result.expiresAt }))
       else finish(failure('execution_failed'))

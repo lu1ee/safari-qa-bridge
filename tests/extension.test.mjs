@@ -77,7 +77,11 @@ function harness(local = {}, memory = {}, flags = {}) {
         injections.push(args);
         if (flags.blocked) return [{ result: { blocked: true } }];
         if (flags.hidden && !args[5]) return [{ result: { error: "foreground_required" } }];
-        if ((args[0] === "click" || args[0] === "fill") && args[1] !== "#safe")
+        if (args[0] === "approve" && flags.targetChanged)
+          return [{ result: { error: "approval_invalid" } }];
+        if (args[0] === "hover" || (args[0] === "key" && (args[1] !== "Enter" || !flags.risky)))
+          return [{ result: { result: { ok: true, simulated: true } } }];
+        if (args[0] === "key" || ((args[0] === "click" || args[0] === "fill") && args[1] !== "#safe"))
           return [{ result: { approval: { label: "변경", reason: "계정 변경" } } }];
         if (args[0] === "captureGuard" && flags.hasInput)
           return [{ result: { error: "capture_not_allowed" } }];
@@ -121,7 +125,8 @@ function harness(local = {}, memory = {}, flags = {}) {
   const renew = () => vm.runInContext("session.expiresAt = Date.now() + 1000; poll(session)", ctx);
   const execute = (action, args) => vm.runInContext("execute", ctx)(vm.runInContext("session", ctx), { action, args });
   const expire = () => vm.runInContext("session.pending.expiresAt = Date.now()", ctx);
-  return { execute, expire, injections, windows, tab, pair, capture, tabs, calls, win, send, tick, renew, settled: firstPoll.promise, delay: () => timer?.delay };
+  const suspend = () => vm.runInContext("session.lastContact = Date.now() - 20000", ctx);
+  return { suspend, execute, expire, injections, windows, tab, pair, capture, tabs, calls, win, send, tick, renew, settled: firstPoll.promise, delay: () => timer?.delay };
 }
 
 test("web messages ignored, navigation out of scope revokes session", async () => {
@@ -298,7 +303,8 @@ async function requestApproval(flags = {}) {
 
 test("only the popup can consume a ticket once, and reads remain available while waiting", async () => {
   const { execute, ticket, send, approvals, windows } = await requestApproval();
-  for (const action of ["click", "fill", "scroll"]) assert.equal((await execute(action)).error, "approval_pending");
+  for (const action of ["click", "fill", "scroll", "hover", "key"])
+    assert.equal((await execute(action, { key: "Tab" })).error, "approval_pending");
   for (const action of ["inspect", "video"]) assert.ok((await execute(action)).result.ok);
   assert.equal((await execute("approve", { ticket })).error, "invalid_action");
   assert.equal(await send("approve", { ticket }, href), undefined);
@@ -431,4 +437,84 @@ test("a temporary visibility mismatch pauses execution without revoking the tab"
   c.tab.windowId++;
   await assert.rejects(c.execute("inspect"), /unsafe_tab/);
   assert.equal((await c.send("status")).approved, false);
+});
+
+test("hover and key only run in the foreground, including with background access", async () => {
+  for (const background of [false, true]) {
+    const c = harness();
+    await c.send("pair", { code, background });
+    const before = c.injections.length;
+    for (const [active, focused] of [[false, true], [true, false], [false, false]]) {
+      c.tab.active = active;
+      c.win.focused = focused;
+      assert.equal((await c.execute("hover", { selector: "#menu" })).error, "foreground_required");
+      assert.equal((await c.execute("key", { key: "Enter" })).error, "foreground_required");
+    }
+    assert.equal(c.injections.length, before);
+    c.tab.active = c.win.focused = true;
+    assert.equal((await c.execute("key", { key: "Escape" })).error, "invalid_key");
+    assert.equal(c.injections.length, before);
+    assert.ok((await c.execute("hover", { selector: "#menu" })).result.simulated);
+    assert.deepEqual(Array.from(c.injections.at(-1)), ["hover", "#menu", href, "", "", false]);
+    for (const key of ["Tab", "Shift+Tab", "Enter"]) {
+      assert.ok((await c.execute("key", { key })).result.simulated);
+      const args = Array.from(c.injections.at(-1));
+      assert.equal(!!args[4], key === "Enter");
+      assert.deepEqual(args, ["key", key, href, "", args[4], false]);
+    }
+  }
+});
+
+test("risky Enter uses the same single-use popup approval and never replays the key", async () => {
+  for (const event of ["accept", "reject", "expire", "change", "switch"]) {
+    const flags = { risky: true };
+    const c = harness({}, {}, flags);
+    await c.send("pair", { code, background: true });
+    const { result } = await c.execute("key", { key: "Enter" });
+    assert.deepEqual(Object.keys(result).sort(), ["approvalRequired", "expiresAt"]);
+    assert.ok(result.approvalRequired);
+    const { pending } = await c.send("status");
+    assert.equal(pending.action, "key");
+    assert.equal(pending.ticket, c.injections.at(-1)[4]);
+    assert.deepEqual(Object.keys(pending).sort(), ["action", "expiresAt", "label", "reason", "tabId", "ticket"]);
+    assert.equal((await c.execute("hover", { selector: "#menu" })).error, "approval_pending");
+    assert.equal((await c.execute("key", { key: "Shift+Tab" })).error, "approval_pending");
+    if (event === "expire") c.expire();
+    if (event === "change") flags.targetChanged = true;
+    if (event === "switch") c.windows.onFocusChanged.emit(3);
+    const { ticket } = pending;
+    const decision = await c.send(event === "reject" ? "reject" : "approve", { ticket });
+    assert.equal(decision.decision, event === "accept" ? "approved" : event === "reject" ? "rejected" : "invalid");
+    assert.equal((await c.send("approve", { ticket })).decision, "invalid");
+    assert.equal(c.injections.filter(a => a[0] === "key").length, 1);
+    assert.equal(c.injections.filter(a => a[0] === "approve").length, ["accept", "change"].includes(event) ? 1 : 0);
+  }
+});
+
+test("popup status rechecks stale connections after the local server restarts", async () => {
+  const flags = {};
+  const c = harness({}, {}, flags);
+  await c.pair();
+  await c.settled;
+  c.suspend();
+  flags.unauthorized = true;
+  const stale = await c.send("status");
+  assert.equal(stale.connected, false);
+  assert.equal(stale.trusted, true);
+  assert.equal(stale.approved, true);
+  flags.unauthorized = false;
+  await c.tick();
+  assert.equal((await c.send("status")).connected, true);
+});
+
+test("pairing failures use distinct popup codes without leaking exception details", async () => {
+  const c = harness();
+  c.tab.status = "loading";
+  assert.equal((await c.pair()).error, "loading");
+  c.tab.status = "complete";
+  c.win.focused = false;
+  assert.equal((await c.pair()).error, "not_ready");
+  const blocked = harness({}, {}, { blocked: true });
+  assert.equal((await blocked.pair()).error, "protected_screen");
+  assert.equal((await harness({}, {}, { offline: true }).pair()).error, "connection_failed");
 });

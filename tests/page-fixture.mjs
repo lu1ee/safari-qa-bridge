@@ -3,14 +3,14 @@ import { webcrypto } from "node:crypto";
 export function pageFixture(href = "http://localhost:3000/demo") {
   class HTMLElement {
     constructor(tagName, innerText = "", attrs = {}) {
-      Object.assign(this, { tagName, innerText, attrs, isConnected: true, clicks: 0, events: [] });
+      Object.assign(this, { tagName, innerText, attrs, tabIndex: 0, isConnected: true, clicks: 0, events: [] });
     }
     getAttribute(name) { return this.attrs[name] ?? null; }
     hasAttribute(name) { return name in this.attrs; }
     get attributes() { return Object.entries(this.attrs).map(([name, value]) => ({ name, value })); }
     get outerHTML() { return JSON.stringify([this.tagName, this.attrs, this.innerText]); }
     getClientRects() { return this.hidden ? [] : [1]; }
-    getBoundingClientRect() { return { left: 0, top: 0, width: 30, height: 20 }; }
+    getBoundingClientRect() { return { left: nodes.indexOf(this) * 40, top: 0, width: 30, height: 20 }; }
     checkVisibility() { return !this.hidden; }
     closest(css) { return css.includes("disabled") && this.disabled ? this : null; }
     matches(css) {
@@ -19,6 +19,7 @@ export function pageFixture(href = "http://localhost:3000/demo") {
     }
     querySelector() { return null; }
     contains(el) { return el === this; }
+    focus() { document.activeElement = this; }
     click() { this.clicks++; }
     scrollIntoView() { this.scrolled = true; }
     dispatchEvent(event) { this.events.push(event.type); }
@@ -36,16 +37,17 @@ export function pageFixture(href = "http://localhost:3000/demo") {
   const button = new HTMLElement("BUTTON", "Next");
   const input = new HTMLInputElement();
   const nodes = [button, input];
-  let hit = button;
+  let hit;
   const document = {
     title: "Private title", visibilityState: "visible", documentElement: { scrollHeight: 900 },
-    querySelector: () => null, elementFromPoint: () => hit,
+    querySelector: () => null, elementFromPoint: x => hit === undefined ? nodes[Math.floor(x / 40)] : hit,
     querySelectorAll(css) { return nodes.filter(el => el.matches(css)); }
   };
   const window = {};
   window.top = window;
   return { button, input, nodes, focus(el) { hit = el; }, globals: {
     document, window, HTMLElement, HTMLInputElement, HTMLTextAreaElement, Event, URL,
+    PointerEvent: Event, MouseEvent: Event,
     location: new URL(href), innerWidth: 800, innerHeight: 600, scrollY: 0,
     crypto: webcrypto, TextEncoder, setTimeout, clearTimeout
   } };

@@ -224,3 +224,51 @@ test('background opt-in stays with the approved tab and excludes sensitive actio
   assert.ok(injections.every(entry => entry.id === tab.id))
   await msg({ type: 'disconnect' })
 })
+
+test('foreground hover, focus traversal and Enter use simulation and single-use approval', async t => {
+  const { bridge, dom, tab, win, msg, code, injections } = await fixture(t)
+  assert.ok((await msg({ type: 'pair', code, background: true })).connected)
+  const call = async (name, args) => JSON.parse((await bridge.call('safari_' + name, args)).content[0].text)
+  const hover = selector => call('hover', { selector })
+  const key = key => call('key', { key })
+  const simulated = mode => ({ ok: true, simulated: true, mode })
+  assert.deepEqual(await hover('item:1'), simulated('pointer-events'))
+  assert.ok(dom.button.events.includes('pointerover'))
+  assert.deepEqual(await hover('none'), simulated('pointer-events'))
+  assert.ok(dom.button.events.includes('pointerout'))
+  assert.equal(dom.button.clicks, 0)
+
+  dom.button.focus()
+  assert.deepEqual(await key('Tab'), simulated('focus'))
+  assert.ok(dom.globals.document.activeElement === dom.input)
+  assert.deepEqual(await key('Shift+Tab'), simulated('focus'))
+  assert.ok(dom.globals.document.activeElement === dom.button)
+  assert.deepEqual(await key('Enter'), simulated('click'))
+  assert.equal(dom.button.clicks, 1)
+
+  dom.button.innerText = 'Delete'
+  const approval = await key('Enter')
+  assert.equal(approval.approvalRequired, true)
+  const { pending } = await msg({ type: 'status' })
+  assert.equal(pending.action, 'key')
+  assert.ok(pending.ticket && !Object.hasOwn(approval, 'ticket'))
+  assert.deepEqual(await key('Enter'), { error: 'approval_pending' })
+  assert.deepEqual(await hover('none'), { error: 'approval_pending' })
+  assert.equal(dom.button.clicks, 1)
+  const approve = () => msg({ type: 'approve', ticket: pending.ticket })
+  assert.equal((await approve()).decision, 'approved')
+  assert.equal((await approve()).decision, 'invalid')
+  assert.equal(dom.button.clicks, 2)
+
+  const count = injections.length
+  for (const inactiveTab of [true, false]) {
+    tab.active = !inactiveTab
+    win.focused = inactiveTab
+    assert.deepEqual(await hover('item:1'), { error: 'foreground_required' })
+    assert.deepEqual(await key('Enter'), { error: 'foreground_required' })
+    assert.deepEqual(await key('Tab'), { error: 'foreground_required' })
+  }
+  assert.equal(injections.length, count)
+  assert.equal(dom.button.clicks, 2)
+  await msg({ type: 'disconnect' })
+})
