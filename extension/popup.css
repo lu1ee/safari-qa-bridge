@@ -15,7 +15,7 @@ button:disabled { opacity: .6; }
 #decision:empty, #message:empty { display: none; }
 form > label { display: block; }
 input[type=checkbox] { width: auto; vertical-align: middle; }
-#limits { margin-top: 0; }
+#diagnostic-info, #limits { margin-top: 0; }
 #approval { border-inline-start: 3px solid #cd8014; padding-inline-start: 12px; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 h2 { margin: 0; font-size: 15px; }

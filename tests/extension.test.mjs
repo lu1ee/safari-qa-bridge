@@ -54,7 +54,8 @@ function harness(local = {}, memory = {}, flags = {}) {
     get: async () => tab, query: async () => [tab],
     captureVisibleTab: async () => "data:image/jpeg;base64,/9j/"
   };
-  const calls = [], injections = [];
+  const calls = [], injections = [], main = [];
+  let active = false;
   const windows = { getLastFocused: async () => win, onFocusChanged: event(), WINDOW_ID_NONE: -1 };
   const area = data => ({
     get: async name => ({ [name]: data[name] }),
@@ -73,7 +74,16 @@ function harness(local = {}, memory = {}, flags = {}) {
     setTimeout(fn, delay) { timer = { fn, delay }; firstPoll.resolve(); }, clearTimeout() { timer = null; },
     browser: { runtime, tabs, storage, alarms,
       windows,
-      scripting: { executeScript: async ({ args }) => {
+      scripting: { executeScript: async ({ args, func, world, target }) => {
+        if (world === "MAIN") {
+          main.push(Array.from(args));
+          assert.equal(target.tabId, 1);
+          assert.equal(func.name, "runDiagnostics");
+          if (flags.main) return [{ result: await flags.main(args[0]) }];
+          if (args[0] === "start") active = true;
+          if (args[0] === "stop") active = false;
+          return [{ result: { active, events: [] } }];
+        }
         injections.push(args);
         if (flags.blocked) return [{ result: { blocked: true } }];
         if (flags.hidden && !args[5]) return [{ result: { error: "foreground_required" } }];
@@ -116,7 +126,7 @@ function harness(local = {}, memory = {}, flags = {}) {
       return ok({ command: null });
     }
   });
-  vm.runInContext(source("page.js") + "\n" + source("background.js"), ctx);
+  vm.runInContext(JSON.parse(source("manifest.json")).background.scripts.map(source).join("\n"), ctx);
   const send = (type, fields, url = runtime.getURL("popup.html")) =>
     runtime.onMessage.emit({ type, ...fields }, { id: "qa", url });
   const pair = (url, capture = false) => send("pair", { code, capture }, url);
@@ -126,7 +136,9 @@ function harness(local = {}, memory = {}, flags = {}) {
   const execute = (action, args) => vm.runInContext("execute", ctx)(vm.runInContext("session", ctx), { action, args });
   const expire = () => vm.runInContext("session.pending.expiresAt = Date.now()", ctx);
   const suspend = () => vm.runInContext("session.lastContact = Date.now() - 20000", ctx);
-  return { suspend, execute, expire, injections, windows, tab, pair, capture, tabs, calls, win, send, tick, renew, settled: firstPoll.promise, delay: () => timer?.delay };
+  const age = () => vm.runInContext("session.recording.last -= 11000", ctx);
+  const diagnose = operation => execute("diagnostics", { operation });
+  return { main, age, diagnose, suspend, execute, expire, injections, windows, tab, pair, capture, tabs, calls, win, send, tick, renew, settled: firstPoll.promise, delay: () => timer?.delay };
 }
 
 test("web messages ignored, navigation out of scope revokes session", async () => {
@@ -181,7 +193,7 @@ test("only a derived credential persists, restored approval renews and restart n
   const first = harness(local, memory);
   await first.pair(undefined, true);
   assert.deepEqual(local, { deviceKey: key });
-  assert.deepEqual(JSON.parse(JSON.stringify(memory)), { approval: { id: 1, windowId: 2, capture: true, background: false } });
+  assert.deepEqual(JSON.parse(JSON.stringify(memory)), { approval: { id: 1, windowId: 2, capture: true, background: false, diagnostics: false } });
   const restored = harness(local, memory);
   await restored.settled;
   assert.equal((await restored.send("status")).connected, true);
@@ -517,4 +529,132 @@ test("pairing failures use distinct popup codes without leaking exception detail
   const blocked = harness({}, {}, { blocked: true });
   assert.equal((await blocked.pair()).error, "protected_screen");
   assert.equal((await harness({}, {}, { offline: true }).pair()).error, "connection_failed");
+});
+
+test("diagnostics are opt-in per approval and never restart with a restored session", async () => {
+  const local = {}, memory = {};
+  const c = harness(local, memory);
+  assert.equal((await c.pair()).diagnostics, false);
+  for (const operation of ["start", "read", "clear", "stop"])
+    assert.equal((await c.diagnose(operation)).error, "diagnostics_not_allowed");
+  await c.send("release");
+  assert.equal((await c.send("pair", { diagnostics: true })).collecting, false);
+  assert.equal((await c.diagnose("keepalive")).error, "diagnostics_invalid");
+  assert.equal((await c.execute("diagnostics", { operation: "start", text: "private" })).error, "diagnostics_invalid");
+  assert.deepEqual(c.main, []);
+  assert.ok((await c.diagnose("start")).result.active);
+  assert.deepEqual(c.main, [["stop", href], ["start", href]]);
+  assert.ok((await c.send("status")).collecting);
+  assert.deepEqual(local, { deviceKey: key });
+  const restored = harness(local, memory);
+  await restored.settled;
+  assert.equal((await restored.send("status")).collecting, false);
+  assert.equal((await restored.diagnose("read")).result.active, false);
+  assert.deepEqual(restored.main, []);
+  await restored.send("release");
+  assert.equal((await restored.send("pair")).diagnostics, false);
+});
+
+test("diagnostic start always requires foreground, hidden reads and keepalive require opt-in", async () => {
+  for (const background of [false, true]) {
+    const c = harness();
+    await c.send("pair", { code, diagnostics: true, background });
+    await c.settled;
+    c.tab.active = false;
+    assert.equal((await c.diagnose("start")).error, "foreground_required");
+    assert.deepEqual(c.main, []);
+    c.tab.active = true;
+    assert.ok((await c.diagnose("start")).result.active);
+    await c.tick();
+    assert.equal(c.main.length, 2);
+    c.age();
+    c.tab.active = false;
+    await c.tabs.onActivated.emit({ windowId: 2, tabId: 3 });
+    await c.tick();
+    assert.deepEqual(c.main.at(-1), [background ? "keepalive" : "stop", href]);
+    const read = await c.diagnose("read");
+    if (background) assert.ok(read.result.active);
+    else assert.equal(read.error, "foreground_required");
+    assert.equal((await c.send("status")).collecting, background);
+  }
+});
+
+test("release, disconnection, navigation and network loss discard the diagnostic buffer", async () => {
+  for (const end of ["release", "disconnect", "navigate", "offline", "external"]) {
+    const flags = {};
+    const c = harness({}, {}, flags);
+    await c.send("pair", { code, diagnostics: true, background: true });
+    await c.settled;
+    await c.diagnose("start");
+    if (end === "offline") {
+      flags.offline = true;
+      await c.tick();
+    } else if (end === "navigate" || end === "external") {
+      c.tab.url = end === "navigate" ? href + "/other" : "https://example.org";
+      await c.tabs.onUpdated.emit(1, { url: c.tab.url });
+    } else await c.send(end);
+    assert.equal((await c.send("status")).collecting, false);
+    if (end === "external") assert.equal(c.main.length, 2);
+    else assert.deepEqual(c.main.at(-1), ["stop", c.tab.url]);
+  }
+});
+
+test("malformed MAIN responses and unavailable injection never leak data or break other commands", async () => {
+  const flags = {};
+  const c = harness({}, {}, flags);
+  await c.send("pair", { code, diagnostics: true });
+  const event = { kind: "resource", category: "image", at: 0, status: 404, duration: 4 };
+  for (const events of [[{ ...event, url: "private" }], [{ ...event, kind: "private" }],
+    [{ ...event, at: Infinity }], [{ ...event, status: 600 }], Array(101).fill(event)]) {
+    await c.diagnose("start");
+    flags.main = () => ({ active: true, events });
+    assert.deepEqual(JSON.stringify(await c.diagnose("read")), '{"error":"diagnostics_invalid"}');
+    delete flags.main;
+  }
+  flags.main = () => { throw new Error("private"); };
+  assert.equal((await c.diagnose("start")).error, "diagnostics_unavailable");
+  assert.ok((await c.execute("inspect")).result.ok);
+});
+
+test("a tab switch during a diagnostic read discards the response", async () => {
+  const flags = {};
+  const c = harness({}, {}, flags);
+  await c.send("pair", { code, diagnostics: true });
+  await c.diagnose("start");
+  flags.main = async operation => {
+    if (operation === "read") await c.tabs.onActivated.emit({ windowId: 2, tabId: 3 });
+    return { active: operation === "read", events: [] };
+  };
+  assert.equal((await c.diagnose("read")).error, "tab_changed");
+  assert.deepEqual(c.main.at(-1), ["stop", href]);
+  assert.equal((await c.send("status")).collecting, false);
+});
+
+test("popup requires a fresh diagnostics choice and distinguishes permission from collection", async () => {
+  assert.match(source("popup.html"), /<input id="diagnostics" type="checkbox" aria-describedby="diagnostic-info">/);
+  const nodes = {};
+  const element = selector => nodes[selector] ??= {
+    checked: false, value: "", dataset: {}, addEventListener() {}
+  };
+  const requests = [];
+  let status = {};
+  const popup = vm.createContext({
+    browser: { runtime: { sendMessage: async request => { requests.push(request); return status; } } },
+    document: { querySelector: element, querySelectorAll: () => [], body: { classList: { toggle() {} } } },
+    setInterval() {}
+  });
+  vm.runInContext(source("popup.js"), popup);
+  await popup.update("status");
+  element("#diagnostics").checked = true;
+  status = { approved: true, diagnostics: true };
+  await popup.update("pair");
+  assert.ok(requests.at(-1).diagnostics);
+  assert.match(element("#message").textContent, /진단 허용 .*수집 안 함/);
+  status.collecting = true;
+  await popup.update("status");
+  assert.match(element("#message").textContent, /진단 수집 중/);
+  status = {};
+  await popup.update("release");
+  await popup.update("pair");
+  assert.equal(requests.at(-1).diagnostics, false);
 });

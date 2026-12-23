@@ -2,6 +2,7 @@ const form = document.querySelector("form");
 const code = document.querySelector("#code");
 const background = document.querySelector("#background");
 const capture = document.querySelector("#capture");
+const diagnostics = document.querySelector("#diagnostics");
 const release = document.querySelector("#release");
 const stopButton = document.querySelector("#stop");
 const state = document.querySelector("#state");
@@ -75,6 +76,8 @@ async function update(type, ticket) {
       request.code = code.value.trim();
       request.background = background.checked;
       request.capture = capture.checked;
+      request.diagnostics = diagnostics.checked;
+      diagnostics.checked = false;
       code.value = "";
       message.textContent = "연결 중…";
     }
@@ -92,7 +95,8 @@ async function update(type, ticket) {
       background.checked = false;
       capture.checked = false;
       const permission = status.capture ? "화면 캡처 허용" : "화면 캡처 차단";
-      message.textContent = permission + " · " + (status.background
+      const diagnosticState = status.collecting ? "진단 수집 중" : status.diagnostics ? "진단 허용 (수집 안 함)" : "진단 차단";
+      message.textContent = diagnosticState + " · " + permission + " · " + (status.background
         ? "백그라운드 조작 허용. 캡처나 추가 승인이 필요하면 승인한 탭을 앞으로 가져와 다시 요청하세요."
         : "승인한 탭을 앞으로 가져와야 조작할 수 있습니다.");
     } else if (error || type !== "status" || message.dataset.approved !== "false") {

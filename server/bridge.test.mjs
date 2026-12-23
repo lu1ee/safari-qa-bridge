@@ -87,15 +87,15 @@ async function fixture(t, timeout = 10000, home = temporaryHome(t)) {
     advance: ms => { time += ms } }
 }
 
-test('stdio handshake, ten tools, closed argument schemas and one delivery per command', async t => {
+test('stdio handshake, eleven tools, closed argument schemas and one delivery per command', async t => {
   const { rpc, input, call, post, pair } = await fixture(t)
   const init = (await rpc('initialize', { protocolVersion: '2025-06-18' })).result
   assert.equal(init.protocolVersion, '2025-06-18')
-  assert.equal(init.serverInfo.version, '0.5.0')
+  assert.equal(init.serverInfo.version, '0.6.0')
   input.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
   assert.deepEqual((await rpc('ping')).result, {})
   const { tools } = (await rpc('tools/list')).result
-  assert.equal(tools.length, 10)
+  assert.equal(tools.length, 11)
   assert.ok(!tools.some(tool => tool.name.includes('approv')))
   const fill = tools.find(tool => tool.name === 'safari_fill')
   assert.deepEqual(fill.inputSchema.required, ['selector', 'text'])
@@ -358,4 +358,53 @@ test('hover and key accept only their closed schemas and report simulated action
     assert.deepEqual(await run('key', { key: 'Enter' }, { error }), { error })
   assert.deepEqual(await run('hover', { selector: 'item:1' }, { error: 'unsafe_hover' }),
     { error: 'unsafe_hover' })
+})
+
+test('diagnostics only accepts bounded, classified events and never echoes arbitrary data', async t => {
+  const { call, rpc, post, pair } = await fixture(t)
+  const { tools } = (await rpc('tools/list')).result
+  const operations = ['start', 'read', 'stop', 'clear']
+  assert.deepEqual(tools.find(tool => tool.name === 'safari_diagnostics').inputSchema, {
+    type: 'object', additionalProperties: false, required: ['operation'],
+    properties: { operation: { type: 'string', enum: operations } },
+  })
+  await pair()
+  for (const args of [undefined, null, {}, { operation: 'debug' }, { operation: ['read'] },
+    { operation: 'read', diagnostics: true }])
+    assert.ok((await call('diagnostics', args)).isError)
+  assert.equal((await post('/poll')).data.command, null)
+
+  async function run(operation, outcome, expected, status = 200) {
+    const reply = call('diagnostics', { operation })
+    const { command } = (await post('/poll')).data
+    assert.equal(command.action, 'diagnostics')
+    assert.deepEqual(command.args, { operation })
+    assert.equal((await post('/result', { id: command.id, ...outcome })).status, status)
+    const response = await reply
+    assert.equal(response.isError, !!expected.error)
+    assert.deepEqual(JSON.parse(response.content[0].text), expected)
+  }
+  const event = { kind: 'resource', at: 0, category: 'fetch', status: 599, duration: 86400000 }
+  const events = Array(98).fill(event).concat(
+    { ...event, at: 86400000, status: 100, duration: 0 },
+    { kind: 'console_error', at: 5, category: 'hydration', status: null, duration: null })
+  for (const operation of operations) {
+    const result = { active: operation === 'start' || operation === 'read', events: operation === 'read' ? events : [] }
+    await run(operation, { result }, result)
+  }
+  const invalid = { error: 'diagnostics_invalid' }
+  for (const result of [null, [], { active: true }, { active: 1, events: [] },
+    { active: false, events: {} }, { active: true, events, url: 'private' },
+    { active: true, events: [...events, event] }])
+    await run('read', { result }, invalid)
+  for (const bad of [null, {}, { ...event, message: 'private' }, { ...event, kind: 'log' },
+    { ...event, category: 'private' }, { ...event, status: 99 }, { ...event, status: 600 },
+    { ...event, status: 200.5 }, { ...event, status: '200' }, { ...event, at: null },
+    { ...event, at: -1 }, { ...event, at: 86400001 }, { ...event, at: 0.5 },
+    { ...event, duration: -1 }, { ...event, duration: 86400001 }, { ...event, duration: 1.5 }])
+    await run('read', { result: { active: true, events: [event, bad] } }, invalid)
+  await run('read', { result: { active: false, events: [] }, extra: 'private' }, invalid, 400)
+  for (const error of ['diagnostics_not_allowed', 'diagnostics_unavailable', 'diagnostics_invalid',
+    'tab_changed', 'foreground_required']) await run('start', { error }, { error })
+  await run('read', { error: 'private' }, { error: 'Safari rejected or failed the command' })
 })

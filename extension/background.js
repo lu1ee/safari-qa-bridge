@@ -57,9 +57,9 @@ async function authenticate(action, credential, s) {
 }
 
 // Only the device credential survives a browser restart. Never persist a bearer token.
-function newSession(tab, capture, background) {
+function newSession(tab, capture, background, diagnostics) {
   return { id: tab.id, windowId: tab.windowId, capture: capture === true,
-    background: background === true, epoch: 0, retry: 1000, busy: false, approved: false };
+    background: background === true, diagnostics: diagnostics === true, epoch: 0, retry: 1000, busy: false, approved: false };
 }
 
 function current(s) {
@@ -84,11 +84,13 @@ async function release(s, forget = false) {
   clearTimeout(s?.timer);
   if (forget) deviceKey = undefined;
   if (!forget) revoke(s?.token);
+  const cleanup = stopDiagnostics(s);
   await persist(() => Promise.all([
     browser.alarms.clear(alarm),
     browser.storage.session?.remove("approval"),
     forget && browser.storage.local.remove("deviceKey")
   ]));
+  await cleanup;
 }
 
 function unsafeTab(s, reason = "tab_changed") {
@@ -104,22 +106,33 @@ function unsafeTab(s, reason = "tab_changed") {
 const backgroundActions = new Set(["inspect", "video", "click", "fill", "scroll", "guard"]);
 
 async function ready(s, action) {
-  current(s);
+  // Cleanup can only remove hooks, including after release or loss of focus.
+  const cleanup = action === "cleanup";
+  if (!cleanup) current(s);
   const [tab, win] = await Promise.all([
     browser.tabs.get(s.id), browser.windows.getLastFocused()
   ]).catch(() => unsafeTab(s));
-  current(s);
+  if (!cleanup) current(s);
   if (tab.id !== s.id || tab.windowId !== s.windowId || !tab.url || !checkLocation(tab.url)) unsafeTab(s);
   if (tab.status !== "complete") {
     if (!s.approved) throw new Error("loading");
     return null;
   }
   const background = !win.focused || win.id !== s.windowId || !tab.active;
-  if (background && !(s.approved && s.background && backgroundActions.has(action))) return null;
+  if (!cleanup && background && !(s.approved && s.background && backgroundActions.has(action))) return null;
   return { href: tab.url, background };
 }
 
 async function inject(s, { href, background }, action, selector = "", text = "", ticket = "") {
+  if (action === "cleanup" || action === "diagnostics") {
+    if (action !== "cleanup") current(s);
+    const operation = action === "cleanup" ? "stop" : selector;
+    const [frame] = await browser.scripting.executeScript({
+      target: { tabId: s.id }, world: "MAIN", func: runDiagnostics, args: [operation, href]
+    });
+    if (action !== "cleanup") current(s);
+    return frame?.result;
+  }
   current(s);
   const [frame] = await browser.scripting.executeScript({
     target: { tabId: s.id }, func: runOnPage, args: [action, selector, href, text, ticket, background]
@@ -169,7 +182,71 @@ async function decide(s, request) {
   }
 }
 
+// MAIN runs in the page's realm. Treat its entire response as untrusted.
+function validDiagnostics(value) {
+  const exact = (obj, ...keys) => obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === keys.length && keys.every(key => Object.hasOwn(obj, key));
+  const milliseconds = n => Number.isInteger(n) && n >= 0 && n <= 86400000;
+  return exact(value, "active", "events") && typeof value.active === "boolean" &&
+    Array.isArray(value.events) && value.events.length <= 100 &&
+    Object.keys(value.events).length === value.events.length &&
+    value.events.every(e => exact(e, "kind", "category", "at", "status", "duration") &&
+      ["console_error", "console_warn", "error", "rejection", "resource"].includes(e.kind) &&
+      ["hydration", "script", "style", "image", "fetch", "xhr", "media", "other"].includes(e.category) &&
+      milliseconds(e.at) && (e.duration === null || milliseconds(e.duration)) &&
+      (e.status === null || (Number.isInteger(e.status) && e.status >= 100 && e.status <= 599)));
+}
+
+async function stopDiagnostics(s) {
+  if (!s?.recording) return;
+  delete s.recording;
+  try {
+    const target = await ready(s, "cleanup");
+    if (target && !s.recording && (!session || session === s)) await inject(s, target, "cleanup");
+  } catch { /* A closed or inaccessible page expires its own lease. */ }
+}
+
+async function diagnostics(s, operation) {
+  if (!s.approved || !s.diagnostics) return { error: "diagnostics_not_allowed" };
+  const epoch = s.epoch, focus = s.focus;
+  const mode = operation === "start" ? "start" : "guard";
+  const changed = () => epoch !== s.epoch || focus !== s.focus || s.expiresAt <= Date.now();
+  try {
+    const target = await ready(s, mode);
+    if (!target) return { error: "foreground_required" };
+    if (changed() || (s.recording && s.recording.href !== target.href)) return { error: "tab_changed" };
+    if (!(await inject(s, target, "guard")).ok) return { error: "foreground_required" };
+    if ((await ready(s, mode))?.href !== target.href || changed()) return { error: "tab_changed" };
+    // Never inherit an old page buffer after a background script restart.
+    if (["read", "clear"].includes(operation) && !s.recording) return { result: { active: false, events: [] } };
+    if (operation === "start" && !s.recording) {
+      const stopped = await inject(s, target, "diagnostics", "stop");
+      if (!validDiagnostics(stopped) || stopped.active || stopped.events.length)
+        return { error: "diagnostics_unavailable" };
+      if ((await ready(s, mode))?.href !== target.href || changed()) return { error: "tab_changed" };
+      s.recording = { href: target.href };
+    }
+    const result = await inject(s, target, "diagnostics", operation);
+    if ((await ready(s, mode))?.href !== target.href || changed()) return { error: "tab_changed" };
+    if (!result || result.error === "diagnostics_unavailable") return { error: "diagnostics_unavailable" };
+    if (!validDiagnostics(result) || (operation !== "read" && result.events.length) ||
+        (result.active && (!s.recording || operation === "stop"))) return { error: "diagnostics_invalid" };
+    if (!result.active) delete s.recording;
+    else if (operation === "start" || operation === "keepalive") s.recording.last = Date.now();
+    return { result };
+  } catch {
+    return { error: session === s ? "diagnostics_unavailable" : "tab_changed" };
+  }
+}
+
 async function execute(s, { action, args }) {
+  if (action === "diagnostics") {
+    if (!["start", "read", "stop", "clear"].includes(args?.operation) || Object.keys(args).length !== 1)
+      return { error: "diagnostics_invalid" };
+    const outcome = await diagnostics(s, args.operation);
+    if (outcome.error && !(s.background && outcome.error === "foreground_required")) await stopDiagnostics(s);
+    return outcome;
+  }
   const simulated = action === "key" || action === "hover";
   const changesPage = simulated || ["click", "fill", "scroll"].includes(action);
   if (!changesPage && !["inspect", "video", "screenshot"].includes(action))
@@ -222,8 +299,8 @@ async function connect(s, credential) {
         current(s);
         deviceKey = s.candidate;
       }
-      const { id, windowId, capture, background } = s;
-      await persist(() => browser.storage.session?.set({ approval: { id, windowId, capture, background } }));
+      const { id, windowId, capture, background, diagnostics } = s;
+      await persist(() => browser.storage.session?.set({ approval: { id, windowId, capture, background, diagnostics } }));
       current(s);
       s.approved = true;
       browser.alarms.create(alarm, { periodInMinutes: 1 });
@@ -251,6 +328,7 @@ async function poll(s) {
       delete s.pending;
       s.token = undefined;
       if (!await connect(s, deviceKey)) {
+        await stopDiagnostics(s);
         delay = 3000;
         return;
       }
@@ -264,12 +342,17 @@ async function poll(s) {
       current(s);
       await post("result", { id: command.id, ...outcome }, s.token);
     }
+    if (s.recording && Date.now() - s.recording.last >= 10000) {
+      const outcome = await diagnostics(s, "keepalive");
+      if (outcome.error) await stopDiagnostics(s);
+    }
     s.retry = 1000;
   } catch (error) {
     if (session !== s) return;
     if (error.message === "denied") return await rejectCredential(s);
     delete s.pending;
     s.token = undefined;
+    await stopDiagnostics(s);
     delay = s.retry;
     s.retry = Math.min(s.retry * 2, 30000);
   } finally {
@@ -278,11 +361,11 @@ async function poll(s) {
   }
 }
 
-async function pair(code, capture, background) {
+async function pair(code, capture, background, diagnostics) {
   if (session || forgetting) return;
   if (!deviceKey && !hex64(code)) return "invalid_code";
   notice = "";
-  const s = session = newSession({}, capture, background);
+  const s = session = newSession({}, capture, background, diagnostics);
   try {
     const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
     current(s);
@@ -326,7 +409,7 @@ async function restore() {
   deviceKey = key;
   const approval = (await browser.storage.session?.get("approval"))?.approval;
   if (!Number.isInteger(approval?.id) || !Number.isInteger(approval.windowId)) return;
-  session = newSession(approval, approval.capture, approval.background);
+  session = newSession(approval, approval.capture, approval.background, approval.diagnostics);
   session.approved = true;
   void poll(session);
 }
@@ -341,7 +424,7 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
   // Resume via the same polling loop instead of trusting a cached token.
   if (request.type === "status" && session?.approved && session.token &&
       Date.now() - session.lastContact >= 10000) await poll(session);
-  if (request.type === "pair") error = await pair(request.code, request.capture, request.background);
+  if (request.type === "pair") error = await pair(request.code, request.capture, request.background, request.diagnostics);
   if (request.type === "release") await release(session);
   if (request.type === "disconnect") await forget();
   let decision;
@@ -351,6 +434,7 @@ browser.runtime.onMessage.addListener(async (request, sender) => {
     reason: p.reason, expiresAt: p.expiresAt, tabId: session.id } : undefined;
   return { pending, decision, connected: !!session?.token && session.expiresAt > Date.now() && Date.now() - session.lastContact < 15000, trusted: !!deviceKey,
     approved: !!session?.approved, capture: !!session?.capture, background: !!session?.background,
+    diagnostics: !!session?.diagnostics, collecting: !!session?.recording?.last,
     expiresAt: session?.expiresAt, error: error || notice };
 });
 
@@ -360,25 +444,32 @@ browser.alarms.onAlarm.addListener(async ({ name }) => {
 });
 browser.tabs.onRemoved.addListener(async id => {
   await restored;
-  if (id === session?.id) await release(session);
+  if (id === session?.id) {
+    delete session.recording;
+    await release(session);
+  }
 });
 browser.tabs.onUpdated.addListener(async (id, change) => {
   await restored;
   if (id !== session?.id) return;
   const s = session;
   if (change.url || change.status) s.epoch++;
-  if (change.url && !checkLocation(change.url)) await release(s);
-  else if (change.status === "complete" || change.url) {
+  if (change.url && !checkLocation(change.url)) return release(s);
+  if (change.url || change.status === "loading") await stopDiagnostics(s);
+  if (change.status === "complete" || change.url) {
     void ready(s, "guard").then(target => target && inject(s, target, "guard")).catch(() => {});
   }
 });
 browser.tabs.onActivated.addListener(({ windowId }) => {
-  if (windowId === session?.windowId) session.epoch++;
+  if (windowId !== session?.windowId) return;
+  session.epoch++;
+  if (!session.background) return stopDiagnostics(session);
 });
 browser.windows.onFocusChanged.addListener(windowId => {
   // Safari may temporarily report WINDOW_ID_NONE while opening its own popup.
   // A different browser window invalidates the ticket, even if focus returns.
   if (!session) return;
   session.focus = (session.focus || 0) + 1;
+  if (windowId !== session.windowId && !session.background) void stopDiagnostics(session);
   if (windowId !== browser.windows.WINDOW_ID_NONE && windowId !== session.windowId) session.epoch++;
 });

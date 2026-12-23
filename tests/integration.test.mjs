@@ -43,7 +43,12 @@ async function fixture(t) {
       captureVisibleTab: async () => { captures++; return 'data:image/jpeg;base64,/9j/2Q==' },
       onUpdated: event(), onRemoved: event(), onActivated: event(),
     },
-    scripting: { executeScript: async ({ func, args, target }) => {
+    scripting: { executeScript: async ({ func, args, target, world }) => {
+      if (func.name === 'runDiagnostics') {
+        assert.equal(world, 'MAIN')
+        assert.equal(args.length, 2)
+        assert.equal(args[1], tab.url)
+      }
       injections.push({ id: target.tabId, action: args[0], background: args[5] })
       assert.equal(target.tabId, tab.id)
       const run = vm.runInContext('(' + func.toString() + ')', page)
@@ -56,7 +61,13 @@ async function fixture(t) {
   document.querySelectorAll = s => s === 'video'
     ? [{ currentTime: 3, paused: false, videoWidth: 1920, duration: 22 }] : query(s)
   const sample = 'fixture-only-input'
+  Object.assign(dom.globals.window, {
+    console: { error() {}, warn() {} }, addEventListener() {}, removeEventListener() {},
+  })
   const page = vm.createContext({
+    performance: { now: () => 10 },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    setInterval() {}, clearInterval() {},
     ...dom.globals,
     setTimeout: (fn, ms) => setTimeout(fn, ms).unref(),
   })
@@ -75,8 +86,9 @@ async function fixture(t) {
       return fetch(bridge.url + new URL(url).pathname, { ...opts, headers: { ...opts.headers, origin } })
     }
   })
-  for (const f of ['page', 'background']) {
-    vm.runInContext(readFileSync(new URL('../extension/' + f + '.js', import.meta.url), 'utf8'), context)
+  const manifest = JSON.parse(readFileSync(new URL('../extension/manifest.json', import.meta.url), 'utf8'))
+  for (const script of manifest.background.scripts) {
+    vm.runInContext(readFileSync(new URL('../extension/' + script, import.meta.url), 'utf8'), context)
   }
   const msg = request => runtime.onMessage.fire(request, { id: runtime.id, url: runtime.getURL('popup.html') })
   async function restart() {
@@ -271,4 +283,52 @@ test('foreground hover, focus traversal and Enter use simulation and single-use 
   assert.equal(injections.length, count)
   assert.equal(dom.button.clicks, 2)
   await msg({ type: 'disconnect' })
+})
+
+test('diagnostics require a separate foreground opt-in and relay only classified events', async t => {
+  const { bridge, dom, tab, msg, code, injections, sample, echoed, browser } = await fixture(t)
+  const call = async operation =>
+    JSON.parse((await bridge.call('safari_diagnostics', { operation })).content[0].text)
+  assert.ok((await msg({ type: 'pair', code, background: true })).connected)
+  assert.deepEqual(await call('start'), { error: 'diagnostics_not_allowed' })
+  assert.ok(!injections.some(entry => entry.action === 'start'))
+  await msg({ type: 'release' })
+  const paired = await msg({ type: 'pair', diagnostics: true, background: true })
+  assert.ok(paired.connected && paired.diagnostics)
+  tab.active = false
+  assert.deepEqual(await call('start'), { error: 'foreground_required' })
+  tab.active = true
+  const original = dom.globals.window.console.error
+  assert.deepEqual(await call('start'), { active: true, events: [] })
+  dom.globals.window.console.error('Hydration failed', sample)
+  assert.deepEqual(await call('read'), { active: true, events: [
+    { kind: 'console_error', at: 0, category: 'hydration', status: null, duration: null },
+  ] })
+  assert.deepEqual(await call('clear'), { active: true, events: [] })
+  assert.deepEqual(await call('read'), { active: true, events: [] })
+  assert.deepEqual(await call('stop'), { active: false, events: [] })
+  assert.equal(dom.globals.window.console.error, original)
+
+  const execute = browser.scripting.executeScript
+  browser.scripting.executeScript = request => request.world === 'MAIN' && request.args[0] === 'read'
+    ? Promise.resolve([{ result: { active: true, events: [], message: sample } }]) : execute(request)
+  assert.deepEqual(await call('start'), { active: true, events: [] })
+  assert.deepEqual(await call('read'), { error: 'diagnostics_invalid' })
+  assert.ok(!echoed())
+  await msg({ type: 'disconnect' })
+})
+
+test('a protected screen revokes diagnostics before the next read', async t => {
+  const { bridge, dom, msg, code, injections, sample, echoed } = await fixture(t)
+  assert.ok((await msg({ type: 'pair', code, diagnostics: true })).connected)
+  const call = operation => bridge.call('safari_diagnostics', { operation })
+  const original = dom.globals.window.console.warn
+  assert.equal((await call('start')).isError, false)
+  dom.globals.window.console.warn(sample)
+  dom.globals.document.title = 'Payment'
+  assert.ok((await call('read')).isError)
+  assert.ok(!injections.some(entry => entry.action === 'read'))
+  assert.ok(!echoed())
+  assert.equal((await msg({ type: 'status' })).connected, false)
+  assert.equal(dom.globals.window.console.warn, original)
 })
